@@ -1,0 +1,53 @@
+name: Publish project files
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: Public URL of the project archive (tar.gz)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Replace the files with the project archive
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/project
+          curl -fsSL --retry 4 --retry-delay 3 -o /tmp/project.tar.gz "$ARCHIVE_URL"
+          tar -tzf /tmp/project.tar.gz > /dev/null
+          tar -xzf /tmp/project.tar.gz -C /tmp/project
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -a /tmp/project/. .
+          rm -rf .github
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "chillinchina"
+          git config user.email "chillinchina@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          cat > /tmp/commit-msg.txt <<'MSG'
+          Publish Dirtillion offline project
+
+          Add the offline game copy: local server, local backend, admin panel, README and game files.
+
+          🤖 Generated with Freebuff
+          Co-Authored-By: Freebuff <noreply@freebuff.com>
+          MSG
+          git commit -F /tmp/commit-msg.txt
+          git push origin HEAD:main
