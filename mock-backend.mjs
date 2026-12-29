@@ -2089,17 +2089,18 @@ export class MockBackend {
     this.announcePos(sess);
   }
 
-  // The batched form of a move: 6 numbers per sample (x, y, vx, vy, f, a).
+  // Batched form of a move: 6 numbers per sample (x, y, vx, vy, f, a).
+  // The offline page does not send it, but older pages can; use the last sample.
   movePlayerBatch(sess, arr) {
-    let last = -1;
-    for (let i = 0; i + 5 < arr.length; i += 6) {
-      if (!Number.isFinite(Number(arr[i])) || !Number.isFinite(Number(arr[i + 1]))) continue;
-      this.setPosition(sess, arr[i], arr[i + 1]);
-      last = i;
+    for (let i = arr.length - 6; i >= 0; i -= 6) {
+      const x = Number(arr[i]);
+      const y = Number(arr[i + 1]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      this.setPosition(sess, x, y);
+      this.movePose(sess, arr[i + 2], arr[i + 3], arr[i + 4], arr[i + 5]);
+      this.announcePos(sess);
+      return;
     }
-    if (last < 0) return;
-    this.movePose(sess, arr[last + 2], arr[last + 3], arr[last + 4], arr[last + 5]);
-    this.announcePos(sess);
   }
 
   setPosition(sess, x, y) {
@@ -2330,9 +2331,8 @@ export class MockBackend {
 
   // Tell the other players this player joined: who they are and where.
   announceJoin(sess) {
-    if (!sess || !this.tokensOnline.has(sess.token)) return;
-    this.sendToOtherPlayers(sess, { t: 'pj', p: [this.playerInfo(sess)] });
-    this.sendToOtherPlayers(sess, { t: 'ps', a: this.playerPosWire(sess) });
+    this.announcePlayer(sess);
+    this.announcePos(sess);
   }
 
   // Tell the other players where this player is now.
