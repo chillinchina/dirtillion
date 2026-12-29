@@ -14,6 +14,10 @@ npm start
 
 Open http://localhost:3000. The admin panel is at http://localhost:3000/admin.
 
+The server listens on all network interfaces. It starts with the default admin
+password below, so set `ADMIN_PASSWORD` (or run with `HOST=127.0.0.1`) before
+you share your network.
+
 ## Admin account
 
 - E-mail: `markttsun@gmail.com`
@@ -30,8 +34,8 @@ The admin panel can:
 - add, set or remove dirt and items for one player
 - give the OP loadout, fill the pet bag, rename, message, teleport to hub, and
   clear items
-- announce to everyone, give dirt to everyone, and give one non-OP item to
-  every online player
+- message every online player, give dirt to all online players, and give one
+  non-OP item to every online player
 - change the admin password
 
 In game chat, the admin can also use `/give`, `/giveall`, `/dirt`, `/announce`,
@@ -48,4 +52,5 @@ In game chat, the admin can also use `/give`, `/giveall`, `/dirt`, `/announce`,
 State is saved in `.data/mock-state.json` (not committed).
 
 Parts of the live site are not included offline: trading, guilds, friends, the
-player teleport list, chess, voice chat, events, shop payments, and reports.
+player teleport list, chess, voice chat, events, the shop, reports, support,
+and the content creator program.
