@@ -250,6 +250,7 @@ export class MockBackend {
     this.tokensOnline = new Set();
     this.onlineSince = new Map();
     this.tpReqs = new Map();
+    this.pose = new Map(); // token -> { vx, vy, f, a } of players in the world
     this.saveTimer = null;
     this.botTimer = null;
     this.botIndex = 0;
@@ -446,6 +447,7 @@ export class MockBackend {
     for (const t of offline) {
       if (remove <= 0) break;
       delete this.state.sessions[t];
+      this.pose.delete(t);
       remove -= 1;
     }
   }
@@ -796,6 +798,8 @@ export class MockBackend {
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
     this.tpReqs.delete(sess.token);
+    this.announceLeave(sess);
+    this.pose.delete(sess.token);
     this.removePetEntities(sess);
   }
 
@@ -973,6 +977,7 @@ export class MockBackend {
     if (res.patch.worn) this.accruePetBag(sess, now, true);
     Object.assign(sess.me, res.patch);
     this.sendSession(sess, { t: 'me', me: res.patch });
+    this.announcePlayer(sess);
     if (res.patch.worn) {
       sess.me.petT = now;
       this.sendSession(sess, this.petBagFor(sess));
@@ -1061,6 +1066,7 @@ export class MockBackend {
       Object.assign(sess.me, res.patch);
       sess.me.petT = now;
       this.sendSession(sess, { t: 'me', me: res.patch });
+      this.announcePlayer(sess);
       this.sendSession(sess, this.petBagFor(sess));
       this.syncPetEntities(sess);
       this.scheduleSave();
@@ -1123,6 +1129,7 @@ export class MockBackend {
     for (const c of this.clients) {
       if (c.player === sess) this.bootstrap(c, true);
     }
+    this.announcePlayer(sess);
     this.broadcastG();
     this.scheduleSave();
   }
@@ -1158,6 +1165,8 @@ export class MockBackend {
     target.lastSeen = now;
     this.bootstrap(ctx, true);
     this.syncPetEntities(target);
+    if (wasOnline) this.announcePlayer(target);
+    else this.announceJoin(target);
     this.broadcastG();
     this.scheduleSave();
   }
@@ -1235,6 +1244,7 @@ export class MockBackend {
     sess.nameNext = now + 7 * 24 * 3600 * 1000;
     acc.name = name;
     this.sendSession(sess, { t: 'myname', name, next: sess.nameNext });
+    this.announcePlayer(sess);
     this.syncPetEntities(sess);
     this.broadcastG();
     this.scheduleSave();
@@ -1467,6 +1477,7 @@ export class MockBackend {
 
   pushGearPatch(sess, patch) {
     this.sendSession(sess, { t: 'me', me: patch });
+    this.announcePlayer(sess);
   }
 
   // All admin panel changes go through here. Returns { ok, message } or
@@ -1583,6 +1594,7 @@ export class MockBackend {
       const acc = sess.guest === false ? this.state.accounts[sess.accountId] : null;
       if (acc) acc.name = name;
       this.sendSession(sess, { t: 'myname', name, next: Number(sess.nameNext) || 0 });
+      this.announcePlayer(sess);
       this.syncPetEntities(sess);
       this.broadcastG();
       this.scheduleSave();
@@ -1597,9 +1609,7 @@ export class MockBackend {
     }
     if (action === 'teleport') {
       const pos = this.spawnPoint(Number(sess.id) || 0);
-      sess.x = pos.x;
-      sess.y = pos.y;
-      this.sendSession(sess, { t: 'tp', x: pos.x, y: pos.y });
+      this.teleportPlayer(sess, pos.x, pos.y);
       this.notifyPlayer(sess, 'Admin teleported you to the hub.');
       this.scheduleSave();
       return { ok: true, message: `Teleported ${who} to the hub.` };
@@ -1790,6 +1800,8 @@ export class MockBackend {
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
     this.tpReqs.delete(sess.token);
+    this.announceLeave(sess);
+    this.pose.delete(sess.token);
     this.removePetEntities(sess);
     this.scheduleSave();
     this.broadcastG();
@@ -1823,12 +1835,10 @@ export class MockBackend {
         this.handleHello(ctx, msg);
         break;
       case 'p':
-        if (sess) this.setPosition(sess, msg.x, msg.y);
+        if (sess) this.movePlayer(sess, msg);
         break;
       case 'pq':
-        if (sess && Array.isArray(msg.a)) {
-          for (let i = 0; i + 5 < msg.a.length; i += 6) this.setPosition(sess, msg.a[i], msg.a[i + 1]);
-        }
+        if (sess && Array.isArray(msg.a)) this.movePlayerBatch(sess, msg.a);
         break;
       case 'view':
         if (sess) this.sendView(ctx, msg);
@@ -1997,10 +2007,12 @@ export class MockBackend {
     }
 
     ctx.player = sess;
+    const wasOnline = this.tokensOnline.has(sess.token);
     if (!this.onlineSince.has(sess.token)) this.onlineSince.set(sess.token, nowMs());
     this.tokensOnline.add(sess.token);
     sess.lastSeen = nowMs();
     this.bootstrap(ctx, !!msg.back);
+    if (!wasOnline) this.announceJoin(sess);
     this.scheduleSave();
     this.broadcastG();
   }
@@ -2063,6 +2075,31 @@ export class MockBackend {
         id: ++this.state.chatSeq,
       });
     }
+    this.sendWorldPlayers(ws, sess);
+  }
+
+  // A move message from the game page: { x, y, vx, vy, f, a }. Keep the
+  // position, remember the motion, and show it to the other players.
+  movePlayer(sess, msg) {
+    const nx = Number(msg.x);
+    const ny = Number(msg.y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+    this.setPosition(sess, nx, ny);
+    this.movePose(sess, msg.vx, msg.vy, msg.f, msg.a);
+    this.announcePos(sess);
+  }
+
+  // The batched form of a move: 6 numbers per sample (x, y, vx, vy, f, a).
+  movePlayerBatch(sess, arr) {
+    let last = -1;
+    for (let i = 0; i + 5 < arr.length; i += 6) {
+      if (!Number.isFinite(Number(arr[i])) || !Number.isFinite(Number(arr[i + 1]))) continue;
+      this.setPosition(sess, arr[i], arr[i + 1]);
+      last = i;
+    }
+    if (last < 0) return;
+    this.movePose(sess, arr[last + 2], arr[last + 3], arr[last + 4], arr[last + 5]);
+    this.announcePos(sess);
   }
 
   setPosition(sess, x, y) {
@@ -2216,6 +2253,115 @@ export class MockBackend {
     this.scheduleSave();
   }
 
+  // ---------------------------------------------------------------- players in the world
+
+  // What the game page needs to draw another player: id, name, country
+  // colour, role, the clothes they wear and the tool in their hand.
+  playerInfo(sess) {
+    const me = sess.me || {};
+    return {
+      id: sess.id,
+      name: sess.name,
+      cc: sess.cc || '',
+      guest: sess.guest !== false,
+      role: this.isAdminSession(sess) ? 2 : 0,
+      tool: me.tool ?? null,
+      worn: { ...(me.worn || {}) },
+    };
+  }
+
+  // Speed, facing and action bits the game page sends with its position.
+  // These stay in memory only and start at standing still.
+  poseOf(sess) {
+    let p = this.pose.get(sess.token);
+    if (!p) {
+      p = { vx: 0, vy: 0, f: 1, a: 0 };
+      this.pose.set(sess.token, p);
+    }
+    return p;
+  }
+
+  movePose(sess, vx, vy, f, a) {
+    const p = this.poseOf(sess);
+    const nx = Number(vx);
+    const ny = Number(vy);
+    const nf = Number(f);
+    const na = Number(a);
+    if (Number.isFinite(nx)) p.vx = Math.max(-2000, Math.min(2000, Math.round(nx)));
+    if (Number.isFinite(ny)) p.vy = Math.max(-2000, Math.min(2000, Math.round(ny)));
+    if (nf === -1 || nf === 1) p.f = nf;
+    if (Number.isFinite(na)) p.a = Math.max(0, Math.min(0xffff, Math.floor(na)));
+  }
+
+  // [id, x, y, vx, vy, facing, action bits] for one player in a `ps` message.
+  playerPosWire(sess) {
+    const p = this.poseOf(sess);
+    return [sess.id, Math.round(sess.x), Math.round(sess.y), p.vx, p.vy, p.f, p.a];
+  }
+
+  // Send one message to every online player except this session.
+  sendToOtherPlayers(sess, obj) {
+    for (const c of this.clients) {
+      if (c.player && c.player !== sess && this.tokensOnline.has(c.player.token)) this.send(c.ws, obj);
+    }
+  }
+
+  // Tell one socket about every other player who is online now.
+  sendWorldPlayers(ws, sess) {
+    const infos = [];
+    const pos = [];
+    const seen = new Set();
+    for (const c of this.clients) {
+      const p = c.player;
+      if (!p || p.token === sess.token || seen.has(p.token) || !this.tokensOnline.has(p.token)) continue;
+      seen.add(p.token);
+      infos.push(this.playerInfo(p));
+      pos.push(...this.playerPosWire(p));
+    }
+    if (infos.length) this.send(ws, { t: 'pj', p: infos });
+    if (pos.length) this.send(ws, { t: 'ps', a: pos });
+  }
+
+  // Tell the other players this player is here (name, role, gear).
+  announcePlayer(sess) {
+    if (!sess || !this.tokensOnline.has(sess.token)) return;
+    this.sendToOtherPlayers(sess, { t: 'pj', p: [this.playerInfo(sess)] });
+  }
+
+  // Tell the other players this player joined: who they are and where.
+  announceJoin(sess) {
+    if (!sess || !this.tokensOnline.has(sess.token)) return;
+    this.sendToOtherPlayers(sess, { t: 'pj', p: [this.playerInfo(sess)] });
+    this.sendToOtherPlayers(sess, { t: 'ps', a: this.playerPosWire(sess) });
+  }
+
+  // Tell the other players where this player is now.
+  announcePos(sess) {
+    if (!sess || !this.tokensOnline.has(sess.token)) return;
+    this.sendToOtherPlayers(sess, { t: 'ps', a: this.playerPosWire(sess) });
+  }
+
+  // Tell the other players this player left the world.
+  announceLeave(sess) {
+    if (!sess) return;
+    this.sendToOtherPlayers(sess, { t: 'pl', i: [sess.id] });
+  }
+
+  // Move a player to a new spot. The player gets `tp`; the other players see
+  // them jump there. Speed and action reset so they stand still.
+  teleportPlayer(sess, x, y) {
+    sess.x = clampInt(x, 0, TILE_X * SUB - 1, sess.x);
+    sess.y = clampInt(y, 0, TILE_Y * SUB - 1, sess.y);
+    const p = this.pose.get(sess.token);
+    if (p) {
+      p.vx = 0;
+      p.vy = 0;
+      p.a = 0;
+    }
+    this.sendSession(sess, { t: 'tp', x: sess.x, y: sess.y });
+    this.announcePos(sess);
+  }
+
   // ---------------------------------------------------------------- teleporting
 
   // Find a player session by name. A guest name typed without its * also works.
@@ -2292,9 +2438,7 @@ export class MockBackend {
     // here: the player who was asked comes over to the one who asked.
     const mover = req.here ? sess : from;
     const host = req.here ? from : sess;
-    mover.x = host.x;
-    mover.y = host.y;
-    this.sendSession(mover, { t: 'tp', x: mover.x, y: mover.y });
+    this.teleportPlayer(mover, host.x, host.y);
     this.sysChatTo(mover, `Teleported to ${host.name}.`);
     this.notifyPlayer(host, `${mover.name} teleported to you.`);
     this.scheduleSave();
@@ -2333,9 +2477,7 @@ export class MockBackend {
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
     const tx = Math.max(0, Math.min(TILE_X - 1, x));
     const ty = Math.max(23, Math.min(TILE_Y - 1, y));
-    sess.x = Math.round((tx + 0.5) * SUB);
-    sess.y = Math.round((ty + 0.2) * SUB);
-    this.sendSession(sess, { t: 'tp', x: sess.x, y: sess.y });
+    this.teleportPlayer(sess, Math.round((tx + 0.5) * SUB), Math.round((ty + 0.2) * SUB));
     this.scheduleSave();
   }
 
@@ -2498,9 +2640,7 @@ export class MockBackend {
         say(`Player not found: ${rest || '(nobody)'}.`);
         return;
       }
-      target.x = sess.x;
-      target.y = sess.y;
-      this.sendSession(target, { t: 'tp', x: target.x, y: target.y });
+      this.teleportPlayer(target, sess.x, sess.y);
       this.notifyPlayer(target, 'Admin brought you over.');
       say(`Brought ${target.name} to you.`);
       this.scheduleSave();
@@ -2515,9 +2655,7 @@ export class MockBackend {
       }
       const tx = Math.max(0, Math.min(TILE_X - 1, Math.floor(x)));
       const ty = Math.max(0, Math.min(TILE_Y - 1, Math.floor(y)));
-      sess.x = Math.round((tx + 0.5) * SUB);
-      sess.y = Math.round((ty + 0.2) * SUB);
-      this.sendSession(sess, { t: 'tp', x: sess.x, y: sess.y });
+      this.teleportPlayer(sess, Math.round((tx + 0.5) * SUB), Math.round((ty + 0.2) * SUB));
       say(`Teleported to ${tx}, ${ty}.`);
       this.scheduleSave();
       return;
@@ -2529,9 +2667,7 @@ export class MockBackend {
         say(`Player not found: ${rest || '(nobody)'}.`);
         return;
       }
-      sess.x = target.x;
-      sess.y = target.y;
-      this.sendSession(sess, { t: 'tp', x: sess.x, y: sess.y });
+      this.teleportPlayer(sess, target.x, target.y);
       say(`Teleported to ${target.name}.`);
       this.scheduleSave();
       return;

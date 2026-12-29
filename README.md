@@ -49,6 +49,12 @@ you; `/tp on` turns it back on. `/tpahere <player>` asks them to come to you,
 and `/tpaccept` and `/tpdeny` answer a request. On the map (M), click a place
 and confirm to teleport there.
 
+## Other players
+
+Players who are online show up in the world and move in real time. You see
+their name, clothes and tool. When you teleport to another player, you stand
+next to them. They leave the world when they close the game.
+
 ## Files
 
 - `server.mjs`: static files, WebSocket, and the admin API (`/api/admin/*`)
