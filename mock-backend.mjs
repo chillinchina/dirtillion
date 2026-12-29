@@ -2256,6 +2256,11 @@ export class MockBackend {
       fail(`${target.name} has teleports turned off.`);
       return false;
     }
+    const existing = this.tpReqs.get(target.token);
+    if (existing && existing.from !== sess.token) {
+      const prev = this.state.sessions[existing.from];
+      if (prev && this.tokensOnline.has(prev.token)) this.sysChatTo(prev, `Your teleport request to ${target.name} was replaced.`);
+    }
     this.tpReqs.set(target.token, { from: sess.token, name: sess.name, here: !!here, at: nowMs() });
     this.sendSession(target, { t: 'tpq', from: sess.name, here: !!here });
     fail(here ? `Asked ${target.name} to come over.` : `Teleport request sent to ${target.name}.`);
@@ -2424,7 +2429,7 @@ export class MockBackend {
       return;
     }
     if (cmd === 'modhelp') {
-      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player> [other], /goto <x> <y>, /who <player>.');
+      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player>, /goto <x> <y>, /who <player>.');
       return;
     }
     if (cmd === 'give') {
@@ -2518,27 +2523,10 @@ export class MockBackend {
       return;
     }
     if (cmd === 'tp' || cmd === 'tpa') {
-      // /tp <player> goes straight there; /tp <player> <other> sends one
-      // player to another. Both names can have spaces.
-      let mover = null;
-      let host = null;
-      if (parts.length >= 2) {
-        mover = this.adminTarget(parts[0]);
-        host = this.adminTarget(parts.slice(1).join(' '));
-        if (!mover || !host) mover = host = null;
-      }
-      if (mover && host) {
-        mover.x = host.x;
-        mover.y = host.y;
-        this.sendSession(mover, { t: 'tp', x: mover.x, y: mover.y });
-        this.notifyPlayer(mover, `Admin teleported you to ${host.name}.`);
-        say(`Teleported ${mover.name} to ${host.name}.`);
-        this.scheduleSave();
-        return;
-      }
-      const target = this.adminTarget(rest.trim());
+      // Admin /tp <player> goes straight there.
+      const target = this.adminTarget(rest);
       if (!target) {
-        say(`Player not found: ${rest.trim() || '(nobody)'}.`);
+        say(`Player not found: ${rest || '(nobody)'}.`);
         return;
       }
       sess.x = target.x;
