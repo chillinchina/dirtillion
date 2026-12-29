@@ -46,6 +46,8 @@ const WORLD_START_LEFT = 1_000_000_000_000;
 const SEED_BROKEN = 90_238_000_000; // pretend past digging so the world bar looks real
 const BASE_ONLINE = 1024;
 const MAX_CHAT = 140;
+// How long a teleport request waits for an answer (the same as the client dialog).
+const TP_REQUEST_MS = 30_000;
 const HUB_VERSION = 1;
 
 // The only admin account. The e-mail names it; the account flag marks it.
@@ -158,8 +160,6 @@ const NOT_AVAILABLE = {
   tready: 'Trading is not included in the offline copy.',
   tsay: 'Trading is not included in the offline copy.',
   tcancel: 'Trading is not included in the offline copy.',
-  tpa: 'Teleports are not included in the offline copy.',
-  tpr: 'Teleports are not included in the offline copy.',
   friend: 'Friends are not included in the offline copy.',
   guild: 'Guilds are not included in the offline copy.',
   report: 'Reports are not included in the offline copy.',
@@ -249,6 +249,7 @@ export class MockBackend {
     this.clients = new Set();
     this.tokensOnline = new Set();
     this.onlineSince = new Map();
+    this.tpReqs = new Map();
     this.saveTimer = null;
     this.botTimer = null;
     this.botIndex = 0;
@@ -665,6 +666,8 @@ export class MockBackend {
         accountId: acc.id,
         email: acc.email,
         admin: true,
+        tpoff: false,
+        tradeoff: false,
         play: 0,
         x: pos.x,
         y: pos.y,
@@ -753,6 +756,8 @@ export class MockBackend {
     sess.lays = normalizeLayouts(sess.lays);
     sess.guest = sess.guest !== false;
     sess.cc = String(sess.cc || 'US').toUpperCase();
+    sess.tpoff = sess.tpoff === true;
+    sess.tradeoff = sess.tradeoff === true;
     sess.play = Math.max(0, Math.floor(Number(sess.play) || 0));
     sess.nameNext = Math.max(0, Math.floor(Number(sess.nameNext) || 0));
     const by = {};
@@ -790,6 +795,7 @@ export class MockBackend {
     sess.lastSeen = nowMs();
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
+    this.tpReqs.delete(sess.token);
     this.removePetEntities(sess);
   }
 
@@ -1783,6 +1789,7 @@ export class MockBackend {
     sess.lastSeen = nowMs();
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
+    this.tpReqs.delete(sess.token);
     this.removePetEntities(sess);
     this.scheduleSave();
     this.broadcastG();
@@ -1917,13 +1924,24 @@ export class MockBackend {
       case 'panel':
         if (sess && this.isAdminSession(sess)) this.send(ctx.ws, { t: 'panel', d: this.adminPanelData() });
         break;
+      case 'prefs':
+        if (sess) this.handlePrefs(ctx, msg);
+        break;
+      case 'tpa':
+        if (sess) this.requestTeleport(sess, msg.name, msg.here === true, { viaCommand: false });
+        break;
+      case 'tpr':
+        if (sess) this.answerTeleport(sess, msg.ok === true);
+        break;
+      case 'warp':
+        if (sess) this.handleWarp(ctx, msg);
+        break;
       case 'perf':
       case 'voice':
       case 'room':
       case 'evgo':
       case 'ph':
       case 'blink':
-      case 'warp':
       case 'kiss':
       case 'pound':
       case 'mv':
@@ -1954,6 +1972,8 @@ export class MockBackend {
         name: this.newName(),
         cc: this.ccFromLang(msg.lang),
         guest: true,
+        tpoff: false,
+        tradeoff: false,
         play: 0,
         x: pos.x,
         y: pos.y,
@@ -2021,7 +2041,7 @@ export class MockBackend {
     this.send(ws, { t: 'shop', d: shopInfo() });
     this.send(ws, this.petBagFor(sess));
     this.send(ws, { t: 'friends', list: [], req: [], sent: [] });
-    this.send(ws, { t: 'prefs', tpoff: false, tradeoff: false });
+    this.send(ws, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
     this.send(ws, { t: 'lays', l: sess.lays, n: LAYOUT_COUNT });
     this.send(ws, this.gMessage());
     // Send every pet that is out, own pets too, so the HUD and the world show them.
@@ -2196,6 +2216,124 @@ export class MockBackend {
     this.scheduleSave();
   }
 
+  // ---------------------------------------------------------------- teleporting
+
+  // Find a player session by name. A guest name typed without its * also works.
+  findSessionByName(raw) {
+    const want = String(raw || '').trim().toLowerCase();
+    if (!want) return null;
+    const all = Object.values(this.state.sessions).filter((s) => s && Number.isFinite(Number(s.id)));
+    const exact = all.find((s) => String(s.name).toLowerCase() === want);
+    if (exact) return exact;
+    const bare = want.replace(/\*+$/, '');
+    const matches = all.filter((s) => String(s.name).toLowerCase().replace(/\*+$/, '') === bare);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
+  // Ask to teleport: here=false means "let me come to you", here=true means
+  // "please come to me". The other player answers with tpr or /tpaccept.
+  requestTeleport(sess, rawName, here, { viaCommand = false } = {}) {
+    const name = String(rawName || '').trim();
+    const fail = (text) => this.sysChatTo(sess, text);
+    if (!name) {
+      fail(here ? 'Use: /tpahere <player>.' : viaCommand ? 'Use: /tp <player> | off | on.' : 'Choose a player to teleport to.');
+      return false;
+    }
+    const target = this.findSessionByName(name);
+    if (!target) {
+      fail(`Player not found: ${name}.`);
+      return false;
+    }
+    if (target.token === sess.token) {
+      fail('You cannot teleport to yourself.');
+      return false;
+    }
+    if (!this.tokensOnline.has(target.token)) {
+      fail(`${target.name} is not online.`);
+      return false;
+    }
+    if (!here && target.tpoff === true) {
+      fail(`${target.name} has teleports turned off.`);
+      return false;
+    }
+    this.tpReqs.set(target.token, { from: sess.token, name: sess.name, here: !!here, at: nowMs() });
+    this.sendSession(target, { t: 'tpq', from: sess.name, here: !!here });
+    fail(here ? `Asked ${target.name} to come over.` : `Teleport request sent to ${target.name}.`);
+    return true;
+  }
+
+  answerTeleport(sess, ok) {
+    const req = this.tpReqs.get(sess.token);
+    if (!req) {
+      this.notifyPlayer(sess, 'There is no teleport request to answer.');
+      return;
+    }
+    this.tpReqs.delete(sess.token);
+    const from = this.state.sessions[req.from];
+    if (nowMs() - req.at > TP_REQUEST_MS) {
+      this.notifyPlayer(sess, 'That teleport request has expired.');
+      if (from && this.tokensOnline.has(from.token)) this.sysChatTo(from, `${sess.name} did not answer the teleport request.`);
+      return;
+    }
+    const alive = !!(from && from !== sess && this.tokensOnline.has(from.token));
+    if (!ok) {
+      if (alive) this.sysChatTo(from, `${sess.name} declined your teleport request.`);
+      return;
+    }
+    if (!alive) {
+      this.notifyPlayer(sess, `${req.name} is no longer online.`);
+      return;
+    }
+    // here: the player who was asked comes over to the one who asked.
+    const mover = req.here ? sess : from;
+    const host = req.here ? from : sess;
+    mover.x = host.x;
+    mover.y = host.y;
+    this.sendSession(mover, { t: 'tp', x: mover.x, y: mover.y });
+    this.sysChatTo(mover, `Teleported to ${host.name}.`);
+    this.notifyPlayer(host, `${mover.name} teleported to you.`);
+    this.scheduleSave();
+  }
+
+  setTpPref(ctx, sess, off) {
+    sess.tpoff = !!off;
+    this.sendSession(sess, { t: 'prefs', tpoff: sess.tpoff, tradeoff: sess.tradeoff === true });
+    this.sysChat(ctx.ws, off ? 'Teleports to you are now off.' : 'Teleports to you are now on.');
+    this.scheduleSave();
+  }
+
+  // The "Teleports to me" setting in the settings window.
+  handlePrefs(ctx, msg) {
+    const sess = ctx.player;
+    if (!sess) return;
+    let changed = false;
+    if (typeof msg.tpoff === 'boolean' && sess.tpoff !== msg.tpoff) {
+      sess.tpoff = msg.tpoff;
+      changed = true;
+    }
+    if (typeof msg.tradeoff === 'boolean' && sess.tradeoff !== msg.tradeoff) {
+      sess.tradeoff = msg.tradeoff;
+      changed = true;
+    }
+    this.sendSession(sess, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
+    if (changed) this.scheduleSave();
+  }
+
+  // The map screen asks the server to jump to a tile column and row.
+  handleWarp(ctx, msg) {
+    const sess = ctx.player;
+    if (!sess) return;
+    const x = Math.floor(Number(msg.x));
+    const y = Math.floor(Number(msg.y));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const tx = Math.max(0, Math.min(TILE_X - 1, x));
+    const ty = Math.max(23, Math.min(TILE_Y - 1, y));
+    sess.x = Math.round((tx + 0.5) * SUB);
+    sess.y = Math.round((ty + 0.2) * SUB);
+    this.sendSession(sess, { t: 'tp', x: sess.x, y: sess.y });
+    this.scheduleSave();
+  }
+
   // ---------------------------------------------------------------- chat
 
   recordChat(msg) {
@@ -2242,25 +2380,51 @@ export class MockBackend {
   }
 
   // Slash commands. The client sends them as chat text; /help and /ping are
-  // handled by the client itself. Only the admin account gets commands.
+  // handled by the client itself. Teleport commands work for every player;
+  // the other admin commands work only for the admin account.
   handleCommand(ctx, raw) {
     const sess = ctx.player;
     const say = (text) => this.sysChat(ctx.ws, text);
-    if (!this.isAdminSession(sess)) {
-      say('Offline copy: that command is not available. /help and /ping work.');
-      return;
-    }
     const parts = raw.slice(1).trim().split(/\s+/).filter(Boolean);
     const cmd = String(parts.shift() || '').toLowerCase();
     const rest = parts.join(' ');
     if (!cmd) return;
+    const admin = this.isAdminSession(sess);
+    if (cmd === 'tpaccept' || cmd === 'tpdeny') {
+      this.answerTeleport(sess, cmd === 'tpaccept');
+      return;
+    }
+    if (cmd === 'tp' || cmd === 'tpa') {
+      const arg = rest.trim();
+      if (/^off$/i.test(arg)) {
+        this.setTpPref(ctx, sess, true);
+        return;
+      }
+      if (/^on$/i.test(arg)) {
+        this.setTpPref(ctx, sess, false);
+        return;
+      }
+      // Only the admin's /tp goes straight to a player; everyone else asks.
+      if (!admin) {
+        this.requestTeleport(sess, arg, false, { viaCommand: true });
+        return;
+      }
+    }
+    if (cmd === 'tpahere') {
+      this.requestTeleport(sess, rest.trim(), true, { viaCommand: true });
+      return;
+    }
+    if (!admin) {
+      say('Offline copy: that command is not available. /help and /ping work.');
+      return;
+    }
     if (cmd === 'admin' || cmd === 'panel') {
       if (cmd === 'panel') this.send(ctx.ws, { t: 'panel', d: this.adminPanelData() });
       say(`Admin panel: ${ctx.origin || ''}/admin (sign in with ${ADMIN_EMAIL}).`);
       return;
     }
     if (cmd === 'modhelp') {
-      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player>, /goto <x> <y>, /who <player>.');
+      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player> [other], /goto <x> <y>, /who <player>.');
       return;
     }
     if (cmd === 'give') {
@@ -2353,15 +2517,28 @@ export class MockBackend {
       this.scheduleSave();
       return;
     }
-    if (cmd === 'tp') {
-      const arg = rest.trim();
-      if (/^(off|on)$/i.test(arg)) {
-        say('Teleport settings are not in the offline copy.');
+    if (cmd === 'tp' || cmd === 'tpa') {
+      // /tp <player> goes straight there; /tp <player> <other> sends one
+      // player to another. Both names can have spaces.
+      let mover = null;
+      let host = null;
+      if (parts.length >= 2) {
+        mover = this.adminTarget(parts[0]);
+        host = this.adminTarget(parts.slice(1).join(' '));
+        if (!mover || !host) mover = host = null;
+      }
+      if (mover && host) {
+        mover.x = host.x;
+        mover.y = host.y;
+        this.sendSession(mover, { t: 'tp', x: mover.x, y: mover.y });
+        this.notifyPlayer(mover, `Admin teleported you to ${host.name}.`);
+        say(`Teleported ${mover.name} to ${host.name}.`);
+        this.scheduleSave();
         return;
       }
-      const target = this.adminTarget(arg);
+      const target = this.adminTarget(rest.trim());
       if (!target) {
-        say(`Player not found: ${arg || '(nobody)'}.`);
+        say(`Player not found: ${rest.trim() || '(nobody)'}.`);
         return;
       }
       sess.x = target.x;

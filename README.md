@@ -41,6 +41,14 @@ The admin panel can:
 In game chat, the admin can also use `/give`, `/giveall`, `/dirt`, `/announce`,
 `/tp`, `/tphere`, `/goto`, `/who`, `/panel` and `/admin`.
 
+## Teleporting
+
+Players can teleport to each other. Use `/tp <player>` or the TP button, and the
+other player says yes or no. `/tp off` stops other players from teleporting to
+you; `/tp on` turns it back on. `/tpahere <player>` asks them to come to you,
+and `/tpaccept` and `/tpdeny` answer a request. On the map (M), click a place
+and confirm to teleport there.
+
 ## Files
 
 - `server.mjs`: static files, WebSocket, and the admin API (`/api/admin/*`)
@@ -51,6 +59,6 @@ In game chat, the admin can also use `/give`, `/giveall`, `/dirt`, `/announce`,
 
 State is saved in `.data/mock-state.json` (not committed).
 
-Parts of the live site are not included offline: trading, guilds, friends, the
-player teleport list, chess, voice chat, events, the shop, reports, support,
-and the content creator program.
+Parts of the live site are not included offline: trading, guilds, friends,
+chess, voice chat, events, the shop, reports, support, and the content creator
+program.
