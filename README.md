@@ -1,2 +1,51 @@
-# dirtillion
-An offline-playable copy of the Dirtillion digging game with a local Node server, local backend and admin panel
+# Dirtillion (offline copy)
+
+A local, playable copy of the Dirtillion digging game. The game page, art and
+sounds are copied from dirtillion.com for offline use. The Node server, local
+backend and admin panel in this repository are custom and make no outbound
+network requests.
+
+## Run it
+
+```bash
+npm ci
+npm start
+```
+
+Open http://localhost:3000. The admin panel is at http://localhost:3000/admin.
+
+## Admin account
+
+- E-mail: `markttsun@gmail.com`
+- Password: `Admin1234` (set the `ADMIN_PASSWORD` environment variable to use a
+  different one)
+
+Only the admin account starts with 100,000,000 dirt and the 9 OP items
+(Shovel of Everything, Excalibur, World Eater, Dev Hoodie, Crown of the
+Trillion, Wings of the Trillion, Pocket Universe, Dirt God, The Trillionth
+Mole). Guests and regular accounts start with 0 dirt and no items.
+
+The admin panel can:
+
+- add, set or remove dirt and items for one player
+- give the OP loadout, fill the pet bag, rename, message, teleport to hub, and
+  clear items
+- announce to everyone, give dirt to everyone, and give one non-OP item to
+  every online player
+- change the admin password
+
+In game chat, the admin can also use `/give`, `/giveall`, `/dirt`, `/announce`,
+`/tp`, `/tphere`, `/goto`, `/who`, `/panel` and `/admin`.
+
+## Files
+
+- `server.mjs`: static files, WebSocket, and the admin API (`/api/admin/*`)
+- `mock-backend.mjs`, `gear.mjs`, `gear-data.mjs`, `packs.mjs`,
+  `item-names.mjs`: local game backend
+- `admin.html`, `admin.js`: admin panel
+- `build.mjs`: copies the runnable files into `dist/` (`npm run build`)
+
+State is saved in `.data/mock-state.json` (not committed).
+
+Parts of the live site are not included offline: trading, guilds, friends, the
+player teleport list, chess, voice chat, events, shop payments, and reports.

@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Dirtillion Admin Panel</title>
+<style>
+  [hidden] { display: none !important; }
+  :root {
+    --bg: #100c09;
+    --bg-2: #17110d;
+    --panel: #201811;
+    --panel-2: #1a130e;
+    --line: #3b2c20;
+    --line-soft: #2b2018;
+    --ink: #f5ebdb;
+    --muted: #b9a78e;
+    --faint: #8a7863;
+    --gold: #f3b64a;
+    --gold-2: #ffd88a;
+    --gold-deep: #b57a1f;
+    --teal: #6fe0bb;
+    --red: #ff7f6b;
+    --violet: #c3adff;
+    --radius: 14px;
+    --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    color: var(--ink);
+    font-family: "Trebuchet MS", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 15px;
+    line-height: 1.45;
+    background:
+      radial-gradient(900px 520px at 8% -10%, rgba(243, 182, 74, 0.14), transparent 62%),
+      radial-gradient(760px 520px at 96% 108%, rgba(111, 224, 187, 0.07), transparent 60%),
+      linear-gradient(158deg, #14100c 0%, #0d0907 58%, #100b08 100%);
+    background-attachment: fixed;
+  }
+  h1, h2, h3 { font-family: Georgia, "Times New Roman", serif; font-weight: 600; letter-spacing: 0.2px; margin: 0; }
+  p { margin: 0; }
+  button, input, select { font: inherit; color: inherit; }
+  ::selection { background: rgba(243, 182, 74, 0.35); }
+
+  /* ------------------------------------------------------------ login */
+  .login-wrap { min-height: 100vh; display: grid; place-items: center; padding: 28px 18px; }
+  .login-card {
+    width: min(430px, 100%);
+    background: linear-gradient(180deg, #241b14, #19120e);
+    border: 1px solid var(--line);
+    border-top: 2px solid var(--gold);
+    border-radius: 18px;
+    padding: 32px 30px 26px;
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+  .mark {
+    width: 46px; height: 46px; border-radius: 12px;
+    display: grid; place-items: center;
+    font-family: Georgia, serif; font-weight: 700; font-size: 24px; color: #2a1a08;
+    background: linear-gradient(160deg, var(--gold-2), var(--gold) 55%, var(--gold-deep));
+    box-shadow: 0 6px 18px rgba(243, 182, 74, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    margin-bottom: 18px;
+  }
+  .login-card h1 { font-size: 27px; margin-bottom: 6px; }
+  .sub { color: var(--muted); font-size: 13.5px; }
+  .login-card label { display: grid; gap: 6px; margin-top: 16px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .login-card .hint { margin-top: 14px; color: var(--faint); font-size: 12.5px; }
+  .login-card .error { margin-top: 14px; padding: 9px 12px; border-radius: 9px; border: 1px solid rgba(255, 127, 107, 0.5); background: rgba(255, 127, 107, 0.1); color: #ffc7bd; font-size: 13.5px; }
+
+  /* ------------------------------------------------------------ inputs & buttons */
+  input, select {
+    width: 100%;
+    background: #130e0b;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 9px 11px;
+    color: var(--ink);
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  }
+  input::placeholder { color: var(--faint); }
+  input:focus, select:focus { border-color: var(--gold); box-shadow: 0 0 0 3px rgba(243, 182, 74, 0.16); background: #17110d; }
+  input[type="number"] { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  select option, select optgroup { background: #17110d; color: var(--ink); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 36px; padding: 7px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: linear-gradient(180deg, #2a2018, #1d1611);
+    color: var(--ink);
+    font-size: 13.5px; font-weight: 600; letter-spacing: 0.01em;
+    cursor: pointer;
+    transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease, filter 0.15s ease;
+  }
+  .btn:hover { border-color: #6a5236; background: linear-gradient(180deg, #33271d, #221a14); }
+  .btn:active { transform: translateY(1px); }
+  .btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+  .btn.primary {
+    color: #2a1a08; border-color: #d39a35;
+    background: linear-gradient(180deg, var(--gold-2), var(--gold) 58%, #dfa13a);
+    box-shadow: 0 4px 14px rgba(243, 182, 74, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  }
+  .btn.primary:hover { filter: brightness(1.06); background: linear-gradient(180deg, #ffe1a1, #f5bc56 58%, #e3a63f); }
+  .btn.danger { color: #ffc3b9; border-color: rgba(255, 127, 107, 0.42); background: rgba(255, 127, 107, 0.08); }
+  .btn.danger:hover { border-color: var(--red); background: rgba(255, 127, 107, 0.16); }
+  .btn.op { color: #efe7ff; border-color: #7b64bd; background: linear-gradient(180deg, #4b3a70, #2f2549); }
+  .btn.op:hover { border-color: #a58dff; background: linear-gradient(180deg, #573f86, #362a55); }
+  .btn.ghost { background: transparent; }
+  .btn.wide { width: 100%; margin-top: 20px; min-height: 42px; font-size: 14.5px; }
+  .btn.chip { min-height: 28px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-family: var(--mono); color: var(--muted); background: rgba(255, 255, 255, 0.025); }
+  .btn.chip:hover { color: var(--gold-2); border-color: var(--gold-deep); }
+  .btn[disabled] { opacity: 0.6; cursor: progress; }
+
+  /* ------------------------------------------------------------ shell */
+  #app-view { max-width: 1260px; margin: 0 auto; padding: 20px 20px 64px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-bottom: 16px; border-bottom: 1px solid var(--line-soft); }
+  .brand { display: flex; align-items: center; gap: 13px; min-width: 0; }
+  .brand .mark { margin: 0; width: 40px; height: 40px; font-size: 21px; border-radius: 11px; }
+  .brand h1 { font-size: 23px; }
+  .brand .sub { margin-top: 1px; }
+  .top-actions { display: flex; gap: 8px; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+  .stat {
+    position: relative; overflow: hidden;
+    background: linear-gradient(180deg, #221a13, #19120e);
+    border: 1px solid var(--line-soft);
+    border-radius: 12px;
+    padding: 11px 13px 10px;
+  }
+  .stat::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 1px; background: linear-gradient(90deg, transparent, rgba(243, 182, 74, 0.55), transparent); }
+  .stat span { display: block; font-size: 10.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--faint); }
+  .stat b { display: block; margin-top: 3px; font-family: Georgia, serif; font-weight: 600; font-size: 21px; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .flash { margin-top: 12px; padding: 10px 14px; border-radius: 10px; font-size: 13.5px; border: 1px solid var(--line); }
+  .flash.good { color: #c8f6e6; border-color: rgba(111, 224, 187, 0.42); background: rgba(111, 224, 187, 0.09); }
+  .flash.bad { color: #ffc7bd; border-color: rgba(255, 127, 107, 0.5); background: rgba(255, 127, 107, 0.1); }
+
+  .layout { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 16px; align-items: start; margin-top: 16px; }
+  .panel {
+    background: linear-gradient(180deg, #231a14, #1b140f);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 15px 16px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  }
+  .panel h2 { font-size: 18px; }
+  .panel h3 { font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--gold); margin-bottom: 11px; }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+  .muted { color: var(--muted); }
+  .faint { color: var(--faint); }
+
+  /* ------------------------------------------------------------ players list */
+  .filters { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-bottom: 10px; }
+  .filters select { width: auto; max-width: 132px; font-size: 13px; padding: 8px 9px; }
+  .player-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 620px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #4a3727 transparent; }
+  .player-btn {
+    width: 100%; display: flex; align-items: center; gap: 10px;
+    text-align: left; cursor: pointer;
+    background: rgba(255, 255, 255, 0.018);
+    border: 1px solid var(--line-soft);
+    border-radius: 10px;
+    padding: 8px 10px;
+    transition: border-color 0.12s ease, background 0.12s ease;
+  }
+  .player-btn:hover { border-color: #5b4530; background: rgba(255, 255, 255, 0.04); }
+  .player-btn.selected { border-color: var(--gold); background: linear-gradient(90deg, rgba(243, 182, 74, 0.13), rgba(243, 182, 74, 0.03)); box-shadow: inset 3px 0 0 var(--gold); }
+  .player-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #4a3a2e; flex: none; }
+  .dot.online { background: var(--teal); box-shadow: 0 0 0 3px rgba(111, 224, 187, 0.16); }
+  .player-main { min-width: 0; flex: 1; }
+  .player-name { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px; font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
+  .player-sub { margin-top: 1px; color: var(--muted); font-size: 12px; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge { display: inline-block; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); font-size: 9.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; line-height: 1.5; white-space: nowrap; }
+  .badge.admin { color: #2a1a08; background: linear-gradient(180deg, var(--gold-2), var(--gold)); border-color: var(--gold-deep); }
+  .badge.account { color: var(--teal); border-color: rgba(111, 224, 187, 0.4); }
+  .badge.guest { color: var(--muted); }
+  .badge.online { color: var(--teal); border-color: rgba(111, 224, 187, 0.3); }
+  .badge.offline { color: var(--faint); }
+  .empty, .empty-card { color: var(--faint); font-size: 13px; padding: 12px 2px 2px; }
+  .empty-card { border-style: dashed; color: var(--muted); padding: 30px 22px; text-align: center; }
+
+  /* ------------------------------------------------------------ player controls */
+  #player-controls { display: grid; gap: 12px; }
+  .selected-card { display: grid; gap: 10px; }
+  .selected-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .selected-top h2 { font-size: 21px; overflow-wrap: anywhere; }
+  .selected-top .sub { margin-top: 2px; font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }
+  .badges { display: flex; gap: 5px; flex-wrap: wrap; padding-top: 4px; }
+  .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0; }
+  .facts div { background: rgba(0, 0, 0, 0.2); border: 1px solid var(--line-soft); border-radius: 9px; padding: 7px 9px; min-width: 0; }
+  .facts dt { font-size: 10px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--faint); }
+  .facts dd { margin: 2px 0 0; font-family: var(--mono); font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .control-grid { display: grid; grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr); gap: 12px; align-items: start; }
+  #player-controls > .panel, .control-grid > .panel { min-width: 0; }
+  .field { display: grid; gap: 5px; margin-bottom: 10px; font-size: 11px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted); }
+  .field input, .field select { text-transform: none; letter-spacing: 0; font-size: 13.5px; }
+  .quick-row, .actions-row { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 9px; }
+  .actions-row .btn { flex: 1 1 auto; }
+  .inline { display: flex; gap: 7px; align-items: stretch; }
+  .inline input, .inline select { flex: 1; min-width: 0; }
+  .inline .btn { flex: none; }
+  .inline input.short { flex: 0 0 76px; }
+  .action-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
+  .action-grid .field { margin-bottom: 4px; }
+
+  /* ------------------------------------------------------------ everyone */
+  .everyone-panel { margin-top: 16px; }
+  .everyone-panel h2 { margin-bottom: 10px; }
+  .everyone-grid { display: grid; grid-template-columns: 1.25fr 0.9fr 1.25fr; gap: 14px; align-items: start; }
+  .everyone-grid h3 { margin-bottom: 7px; }
+  .everyone-grid input, .everyone-grid select { font-size: 13.5px; padding: 8px 10px; }
+
+  /* ------------------------------------------------------------ admin account */
+  .account-panel { margin-top: 16px; }
+  .account-panel h2 { margin-bottom: 4px; }
+  .account-sub { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+  .pw-grid { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 10px; align-items: end; }
+  .pw-grid .field { margin-bottom: 0; }
+  .pw-grid input { font-size: 13.5px; padding: 8px 10px; }
+  body.busy .controls .btn, body.busy .everyone-panel .btn, body.busy .account-panel .btn, body.busy #btn-logout, body.busy #btn-refresh {
+    opacity: 0.6;
+    pointer-events: none;
+  }
+
+  @media (max-width: 1000px) {
+    .layout { grid-template-columns: 300px minmax(0, 1fr); }
+    .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .everyone-grid { grid-template-columns: 1fr 1fr; }
+    .everyone-grid > div:first-child { grid-column: 1 / -1; }
+    .pw-grid { grid-template-columns: 1fr 1fr; }
+  }
+  @media (max-width: 820px) {
+    .layout { grid-template-columns: 1fr; }
+    .player-list { max-height: 300px; }
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .control-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 600px) {
+    #app-view { padding: 14px 12px 48px; }
+    .action-grid, .everyone-grid, .pw-grid { grid-template-columns: 1fr; }
+    .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .topbar { align-items: flex-start; }
+    .brand h1 { font-size: 20px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="login-view" class="login-wrap">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div class="mark" aria-hidden="true">D</div>
+    <h1>Dirtillion Admin</h1>
+    <p class="sub">Sign in with the admin account to grant dirt, items and more.</p>
+    <label for="login-who">Admin e-mail
+      <input id="login-who" name="who" type="text" value="markttsun@gmail.com" autocomplete="username" autocapitalize="off" spellcheck="false" required>
+    </label>
+    <label for="login-pass">Password
+      <input id="login-pass" name="pass" type="password" autocomplete="current-password" required>
+    </label>
+    <p id="login-error" class="error" role="alert" hidden></p>
+    <button type="submit" class="btn primary wide" id="login-btn">Sign in</button>
+    <p class="hint">Only the admin account (markttsun@gmail.com) can open this panel.</p>
+  </form>
+</div>
+
+<div id="app-view" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">D</div>
+      <div>
+        <h1>Dirtillion Admin Panel</h1>
+        <p id="admin-who" class="sub"></p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button type="button" class="btn ghost" id="btn-refresh">Refresh</button>
+      <button type="button" class="btn ghost" id="btn-logout">Sign out</button>
+    </div>
+  </header>
+
+  <section class="stats" id="stats" aria-label="Server stats"></section>
+  <p id="flash" class="flash" role="status" aria-live="polite" hidden></p>
+
+  <div class="layout">
+    <section class="panel players-panel" aria-label="Players">
+      <div class="panel-head">
+        <h2>Players</h2>
+        <span id="players-count" class="muted"></span>
+      </div>
+      <div class="filters">
+        <input id="player-search" type="search" placeholder="Search name, e-mail or id" aria-label="Search players" autocomplete="off">
+        <select id="player-filter" aria-label="Filter players">
+          <option value="all">All players</option>
+          <option value="online">Online now</option>
+          <option value="accounts">Accounts</option>
+          <option value="guests">Guests</option>
+        </select>
+      </div>
+      <ul id="player-list" class="player-list"></ul>
+      <p id="players-empty" class="empty" hidden>No players match.</p>
+    </section>
+
+    <section class="controls" aria-label="Player controls">
+      <div id="no-player" class="panel empty-card">Pick a player from the list to control them. The admin account is picked for you.</div>
+      <div id="player-controls" hidden>
+        <div class="panel selected-card">
+          <div class="selected-top">
+            <div>
+              <h2 id="sel-name"></h2>
+              <p id="sel-sub" class="sub"></p>
+            </div>
+            <div id="sel-badges" class="badges"></div>
+          </div>
+          <dl class="facts">
+            <div><dt>Dirt</dt><dd id="sel-dirt"></dd></div>
+            <div><dt>Dirt broken</dt><dd id="sel-broken"></dd></div>
+            <div><dt>Items</dt><dd id="sel-items"></dd></div>
+            <div><dt>Active pets</dt><dd id="sel-pets"></dd></div>
+            <div><dt>Held tool</dt><dd id="sel-tool"></dd></div>
+            <div><dt>Played</dt><dd id="sel-played"></dd></div>
+            <div><dt>Last seen</dt><dd id="sel-seen"></dd></div>
+            <div><dt>Player id</dt><dd id="sel-id"></dd></div>
+          </dl>
+        </div>
+
+        <div class="control-grid">
+          <section class="panel">
+            <h3>Dirt</h3>
+            <label class="field" for="dirt-amount">Amount
+              <input id="dirt-amount" type="number" min="0" step="1" value="100000000" inputmode="numeric">
+            </label>
+            <div class="quick-row">
+              <button type="button" class="btn chip" data-dirt-quick="1000000">+1M</button>
+              <button type="button" class="btn chip" data-dirt-quick="100000000">+100M</button>
+              <button type="button" class="btn chip" data-dirt-quick="1000000000">+1B</button>
+              <button type="button" class="btn chip" data-dirt-quick="10000000000">+10B</button>
+              <button type="button" class="btn chip" data-dirt-quick="1000000000000">+1T</button>
+            </div>
+            <div class="actions-row">
+              <button type="button" class="btn primary" id="btn-dirt-add">Add dirt</button>
+              <button type="button" class="btn" id="btn-dirt-set">Set dirt</button>
+              <button type="button" class="btn danger" id="btn-dirt-zero">Set 0</button>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h3>Items</h3>
+            <label class="field" for="item-filter">Find an item
+              <input id="item-filter" type="search" placeholder="Search name or id" autocomplete="off">
+            </label>
+            <label class="field" for="item-select">Item
+              <select id="item-select"></select>
+            </label>
+            <label class="field" for="item-count">Count
+              <input id="item-count" type="number" min="1" step="1" value="1" inputmode="numeric">
+            </label>
+            <div class="actions-row">
+              <button type="button" class="btn primary" id="btn-item-give">Give item</button>
+              <button type="button" class="btn danger" id="btn-item-remove">Remove copies</button>
+            </div>
+            <div class="quick-row">
+              <button type="button" class="btn op" id="btn-give-op">Give OP loadout</button>
+              <button type="button" class="btn" id="btn-give-all">Give every item</button>
+              <button type="button" class="btn" id="btn-fill-bag">Fill pet bag</button>
+            </div>
+          </section>
+        </div>
+
+        <section class="panel">
+          <h3>Player actions</h3>
+          <div class="action-grid">
+            <div>
+              <label class="field" for="rename-input">New name</label>
+              <div class="inline">
+                <input id="rename-input" maxlength="16" placeholder="New name" autocomplete="off">
+                <button type="button" class="btn" id="btn-rename">Rename</button>
+              </div>
+            </div>
+            <div>
+              <label class="field" for="message-input">Private message</label>
+              <div class="inline">
+                <input id="message-input" maxlength="300" placeholder="Shows as a toast in their game" autocomplete="off">
+                <button type="button" class="btn" id="btn-message">Send</button>
+              </div>
+            </div>
+          </div>
+          <div class="actions-row">
+            <button type="button" class="btn" id="btn-teleport">Teleport to hub</button>
+            <button type="button" class="btn danger" id="btn-clear-items">Clear items and gear</button>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel everyone-panel" aria-label="Everyone">
+    <h2>Everyone</h2>
+    <div class="everyone-grid">
+      <div>
+        <h3>Announcement</h3>
+        <div class="inline">
+          <input id="announce-input" maxlength="200" placeholder="Message to every online player" autocomplete="off">
+          <button type="button" class="btn primary" id="btn-announce">Announce</button>
+        </div>
+      </div>
+      <div>
+        <h3>Dirt for all online</h3>
+        <div class="inline">
+          <input id="all-dirt-amount" type="number" min="0" step="1" value="1000000" inputmode="numeric" aria-label="Dirt for all online">
+          <button type="button" class="btn" id="btn-all-dirt">Give dirt</button>
+        </div>
+      </div>
+      <div>
+        <h3>Item for all online</h3>
+        <div class="inline">
+          <select id="all-item-select" aria-label="Item for all online"></select>
+          <input id="all-item-count" type="number" min="1" step="1" value="1" class="short" inputmode="numeric" aria-label="Count for all online">
+          <button type="button" class="btn" id="btn-all-item">Give item</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel account-panel" aria-label="Admin account">
+    <h2>Admin account</h2>
+    <p class="account-sub">Change the password for markttsun@gmail.com. Other admin panel sign-ins are signed out.</p>
+    <div class="pw-grid">
+      <label class="field" for="pw-current">Current password
+        <input id="pw-current" type="password" autocomplete="current-password">
+      </label>
+      <label class="field" for="pw-new">New password
+        <input id="pw-new" type="password" autocomplete="new-password" minlength="6">
+      </label>
+      <label class="field" for="pw-again">Repeat new password
+        <input id="pw-again" type="password" autocomplete="new-password" minlength="6">
+      </label>
+      <button type="button" class="btn primary" id="btn-password">Change password</button>
+    </div>
+  </section>
+</div>
+
+<script src="/admin.js" defer></script>
+</body>
+</html>
