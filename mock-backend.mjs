@@ -2328,6 +2328,12 @@ export class MockBackend {
     this.send(ws, this.friendsMessage(sess));
     const bDuel = this.duelOfToken(sess.token);
     if (bDuel) this.send(ws, this.duelPayloadFor(bDuel, sess.token));
+    // A player who joins while an event is running must still see its bar,
+    // and the golden dirt's position so it can be drawn and hit.
+    if (this.event) {
+      this.send(ws, this.eventWire());
+      if (this.event.k === 'gold') this.send(ws, { t: 'gd', x: this.event.x, y: this.event.y });
+    }
     this.send(ws, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
     this.send(ws, { t: 'lays', l: sess.lays, n: LAYOUT_COUNT });
     this.send(ws, this.gMessage());

@@ -97,15 +97,14 @@ export async function start(opts, url, token) {
       queue: [],
       transceiver: null,
       haveRemote: false,
+      offerer: myId > 0 && myId < Number(id),
+      makingOffer: false,
+      wantOffer: false,
+      wantNeedOffer: false,
+      chain: Promise.resolve(),
       order: order++,
     };
     peers.set(p.id, p);
-    try {
-      p.transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
-      if (localStream && localStream.getAudioTracks()[0]) {
-        p.transceiver.sender.replaceTrack(localStream.getAudioTracks()[0]).catch(() => {});
-      }
-    } catch {}
     pc.onicecandidate = (ev) => {
       if (ev.candidate) signal(p.id, { ice: ev.candidate.toJSON() });
     };
@@ -144,39 +143,118 @@ export async function start(opts, url, token) {
     }
   }
 
-  async function makeOffer(p) {
+  // All SDP and ICE work for one peer runs in order, so an offer, an answer
+  // and a microphone arriving at the same time cannot interleave.
+  function runPeer(p, fn) {
+    p.chain = p.chain.then(fn, fn).catch(() => {});
+    return p.chain;
+  }
+
+  function liveTrack() {
+    if (!localStream) return null;
+    return localStream.getAudioTracks().find((t) => t.readyState === 'live') || null;
+  }
+
+  function audioTransceiver(p) {
+    const trs = p.pc.getTransceivers();
+    return (
+      trs.find((t) => t.mid !== null && t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+      trs.find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+      null
+    );
+  }
+
+  async function useTransceiver(p, tr) {
+    if (!tr) return null;
+    p.transceiver = tr;
     try {
+      tr.direction = 'sendrecv';
+    } catch {}
+    const track = liveTrack();
+    if (track) {
+      try {
+        await tr.sender.replaceTrack(track);
+      } catch {}
+    }
+    return tr;
+  }
+
+  // Only the lower-id peer makes offers for a pair. The other side asks for a
+  // new offer when its microphone arrives later, so offers never collide and
+  // both sides can send and receive audio.
+  async function offerNow(p) {
+    if (closed || p.pc.signalingState === 'closed') return;
+    if (p.pc.signalingState !== 'stable') {
+      p.wantOffer = true;
+      return;
+    }
+    p.makingOffer = true;
+    try {
+      let tr = p.transceiver || audioTransceiver(p);
+      if (!tr) tr = p.pc.addTransceiver('audio', { direction: 'sendrecv' });
+      await useTransceiver(p, tr);
       const offer = await p.pc.createOffer();
       await p.pc.setLocalDescription(offer);
       signal(p.id, { sdp: p.pc.localDescription });
-    } catch {}
+    } catch {
+    } finally {
+      p.makingOffer = false;
+      if (p.wantOffer && !closed) {
+        p.wantOffer = false;
+        if (p.offerer) setTimeout(() => makeOffer(p), 0);
+      }
+    }
   }
 
-  async function onSignal(from, data) {
-    const id = Number(from);
-    if (!id || id === myId || !data) return;
-    let p = peers.get(id);
+  function makeOffer(p) {
+    return runPeer(p, () => offerNow(p));
+  }
+
+  async function handleSignal(p, data) {
+    if (data.needOffer) {
+      if (p.offerer) makeOffer(p);
+      return;
+    }
     if (data.sdp && data.sdp.type === 'offer') {
-      if (!p) p = makePeer(id, null);
+      if (p.offerer) return;
       try {
         await p.pc.setRemoteDescription(data.sdp);
         p.haveRemote = true;
         await flushIce(p);
+        const tr = audioTransceiver(p);
+        if (tr) await useTransceiver(p, tr);
+        const hadTrack = !!(tr && tr.sender && tr.sender.track && tr.sender.track.readyState === 'live');
         const answer = await p.pc.createAnswer();
         await p.pc.setLocalDescription(answer);
-        signal(id, { sdp: p.pc.localDescription });
+        signal(p.id, { sdp: p.pc.localDescription });
+        // If the microphone arrived while the answer was being built, ask the
+        // offerer for a new offer so the track gets into the SDP.
+        if (!hadTrack && liveTrack()) {
+          const nowTr = p.transceiver || audioTransceiver(p);
+          if (nowTr) await useTransceiver(p, nowTr);
+          signal(p.id, { needOffer: true });
+        } else if (p.wantNeedOffer && liveTrack()) {
+          p.wantNeedOffer = false;
+          signal(p.id, { needOffer: true });
+        }
       } catch {}
       return;
     }
-    if (!p) p = makePeer(id, null);
     if (data.sdp && data.sdp.type === 'answer') {
+      if (!p.offerer) return;
       try {
-        if (p.pc.signalingState !== 'closed' && !p.haveRemote) {
+        if (p.pc.signalingState === 'have-local-offer') {
           await p.pc.setRemoteDescription(data.sdp);
           p.haveRemote = true;
           await flushIce(p);
+          const tr = audioTransceiver(p);
+          if (tr) await useTransceiver(p, tr);
         }
       } catch {}
+      if (p.wantOffer) {
+        p.wantOffer = false;
+        makeOffer(p);
+      }
       return;
     }
     if (data.ice) {
@@ -190,12 +268,17 @@ export async function start(opts, url, token) {
     }
   }
 
+  function onSignal(from, data) {
+    const id = Number(from);
+    if (!id || id === myId || !data) return;
+    let p = peers.get(id);
+    if (!p) p = makePeer(id, null);
+    return runPeer(p, () => handleSignal(p, data));
+  }
+
   function addPeer(id, name, initiate) {
     const p = makePeer(id, name);
-    if (initiate && !p.haveRemote) {
-      // Only the lower id starts the offer, so both sides never collide.
-      if (myId < p.id) makeOffer(p);
-    }
+    if (initiate && p.offerer && !p.haveRemote && p.pc.signalingState === 'stable') makeOffer(p);
     return p;
   }
 
@@ -295,8 +378,19 @@ export async function start(opts, url, token) {
         audioContext();
         for (const p of peers.values()) {
           try {
-            if (p.transceiver) await p.transceiver.sender.replaceTrack(track);
-            else if (track) p.pc.addTrack(track, stream);
+            await runPeer(p, async () => {
+              if (p.pc.signalingState === 'closed') return;
+              const tr = p.transceiver || audioTransceiver(p);
+              if (tr) await useTransceiver(p, tr);
+              if (!p.haveRemote) return;
+              if (p.offerer) {
+                makeOffer(p);
+              } else if (p.pc.signalingState === 'stable') {
+                signal(p.id, { needOffer: true });
+              } else {
+                p.wantNeedOffer = true;
+              }
+            });
           } catch {}
         }
         return true;
