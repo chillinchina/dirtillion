@@ -1,0 +1,37 @@
+name: Publish offline copy
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: Archive URL
+        required: true
+      archive_sha256:
+        description: Archive SHA256
+        required: true
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Download and verify
+        run: |
+          curl -fsSL -A "Mozilla/5.0" -o /tmp/site.tar.gz "${{ inputs.archive_url }}"
+          echo "${{ inputs.archive_sha256 }}  /tmp/site.tar.gz" | sha256sum -c -
+      - name: Replace tree and push
+        run: |
+          shopt -s dotglob
+          for f in *; do
+            if [ "$f" = ".git" ] || [ "$f" = ".github" ]; then continue; fi
+            rm -rf -- "$f"
+          done
+          tar -xzf /tmp/site.tar.gz -C .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Publish offline copy" || true
+          git push origin HEAD:main
