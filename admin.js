@@ -141,6 +141,7 @@
     players = Array.isArray(data.players) ? data.players : [];
     if (data.admin) $('admin-who').textContent = `${data.admin.name} · ${data.admin.email}`;
     renderStats(data.stats || {});
+    renderReports(Array.isArray(data.reports) ? data.reports : []);
     if (!selectedId) {
       const admin = players.find((p) => p.admin);
       selectedId = admin ? admin.id : null;
@@ -175,6 +176,24 @@
     ];
     const wrap = $('stats');
     wrap.replaceChildren(...tiles.map(([label, value]) => el('div', { class: 'stat' }, el('span', {}, label), el('b', { title: value }, value))));
+  }
+
+  function renderReports(reports) {
+    const panel = $('reports-panel');
+    const list = $('reports-list');
+    if (!panel || !list) return;
+    panel.hidden = reports.length === 0;
+    $('reports-count').textContent = reports.length ? `${reports.length} newest first` : '';
+    list.replaceChildren(
+      ...reports.map((r) =>
+        el(
+          'li',
+          {},
+          el('span', { class: 'n' }, `${r.from || '?'} reported ${r.target || '?'}`),
+          el('small', { class: 'muted' }, `${r.why || 'no reason given'} · ${new Date(Number(r.at) || 0).toLocaleString()}`),
+        ),
+      ),
+    );
   }
 
   // ------------------------------------------------------------ players list

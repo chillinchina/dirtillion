@@ -29,4 +29,4 @@ export const BUILD_FILES = [
 export const BUILD_DIRS = STATIC_DIRS.map((dir) => dir.slice(1, -1));
 
 // Server-side modules copied into dist/ next to the site files.
-export const SERVER_FILES = ['server.mjs', 'site-manifest.mjs', 'mock-backend.mjs', 'packs.mjs', 'gear.mjs', 'gear-data.mjs', 'item-names.mjs'];
+export const SERVER_FILES = ['server.mjs', 'site-manifest.mjs', 'mock-backend.mjs', 'packs.mjs', 'gear.mjs', 'gear-data.mjs', 'item-names.mjs', 'chess.mjs', 'voice-local.mjs'];

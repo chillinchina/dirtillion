@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { WebSocket } from 'ws';
-import { buyPack, cleanItems, itemCatalog, itemInfo, itemKinds } from './packs.mjs';
+import { PACK_CATS, buyPack, cleanItems, itemCatalog, itemInfo, itemKinds, maxPackTier, rollPackItem } from './packs.mjs';
 import { ITEM_NAMES } from './item-names.mjs';
+import { applyMove, initialGame, moveString } from './chess.mjs';
 import {
   ADMIN_GIFT_VERSION,
   LAYOUT_COUNT,
@@ -49,6 +50,45 @@ const MAX_CHAT = 140;
 // How long a teleport request waits for an answer (the same as the client dialog).
 const TP_REQUEST_MS = 30_000;
 const HUB_VERSION = 1;
+
+// Social features: trade, guilds, friends, chess, events, shop and reports.
+const TRADE_REQUEST_MS = 45_000;
+const TRADE_LOCK_MS = 3_000;
+const DUEL_REQUEST_MS = 45_000;
+const DUEL_CLOCK_MS = 180_000;
+const DUEL_START_MS = 3_000;
+const GUILD_FOUND_COST = 10_000_000;
+const GUILD_CHANGE_MS = 7 * 24 * 3600 * 1000;
+const GUILD_BASE_CAP = 10;
+const GUILD_CAP_STEP = 5;
+const GUILD_MAX_CAP = 50;
+const GUILD_LEVELS = [
+  { need: 2e7, cost: 5e6 },
+  { need: 6e7, cost: 1e7 },
+  { need: 15e7, cost: 2e7 },
+  { need: 35e7, cost: 4e7 },
+  { need: 7e8, cost: 75e6 },
+  { need: 125e7, cost: 125e6 },
+  { need: 2e9, cost: 2e8 },
+  { need: 3e9, cost: 3e8 },
+];
+const GUILD_MAX_LEVEL = GUILD_LEVELS.length + 1;
+const SUPPORT_PLACES = [0, 20, 30];
+const SUP_COLOR_COUNT = 8;
+const SUP_THEME_COUNT = 8;
+const SHOP_PRICES = { sup: '$4.99', super: '$9.99', up: '$4.99' };
+const CONCEPT_PRICE = '$9.99';
+const CC_MIN_VIEWS = 10_000;
+const EVENT_FIRST_DELAY_MS = 20_000;
+const EVENT_GAP_MS = 45_000;
+const GOLD_EVENT_MS = 150_000;
+const BOSS_EVENT_MS = 180_000;
+// Example Special Concepts shown in the shop's "Examples" box.
+const SHOP_MADE = [
+  { item: 't_grandmaster', kind: 'tool', who: 'GraniteGreta', done: Date.UTC(2026, 9, 14) },
+  { item: 'c_dragonarmor', kind: 'cloth', who: 'DeepDiggle', done: Date.UTC(2026, 9, 22) },
+  { item: 'p_prismfox', kind: 'pet', who: 'MoltenMole', done: Date.UTC(2026, 10, 3) },
+];
 
 // The only admin account. The e-mail names it; the account flag marks it.
 export const ADMIN_EMAIL = 'markttsun@gmail.com';
@@ -150,26 +190,113 @@ const CHAT_LOOP = [
   [7, 'grinding for a better shovel, wish me luck'],
 ];
 
-function shopInfo() {
-  return { on: true, guest: true, price: '', test: false, full: false, mine: [], made: [] };
+// Supporter tag value: the page reads this number next to a name.
+// tier 1 = Supporter, tier 2 = Super Supporter; look packs colors and switches.
+function suTag(tier, look) {
+  if (tier !== 1 && tier !== 2) return 0;
+  const l = Number(look) || 0;
+  const plain = !!(l & 256);
+  const superStyle = tier === 2 && !plain;
+  const c = l & 15;
+  const u = (l >> 4) & 15;
+  const idx = Math.min(superStyle ? u : c, (superStyle ? SUP_THEME_COUNT : SUP_COLOR_COUNT) - 1);
+  return (
+    (superStyle ? 2 : 1) |
+    (idx << 2) |
+    (l & 512 ? 0 : 64) |
+    (l & 1024 ? 0 : 256) |
+    (tier === 2 ? 128 | (l & 2048 ? 0 : 512) | (l & 4096 ? 0 : 1024) : 0)
+  );
 }
 
-const NOT_AVAILABLE = {
-  trade: 'Trading is not included in the offline copy.',
-  tans: 'Trading is not included in the offline copy.',
-  tready: 'Trading is not included in the offline copy.',
-  tsay: 'Trading is not included in the offline copy.',
-  tcancel: 'Trading is not included in the offline copy.',
-  friend: 'Friends are not included in the offline copy.',
-  guild: 'Guilds are not included in the offline copy.',
-  report: 'Reports are not included in the offline copy.',
-  dask: 'Chess is not included in the offline copy.',
-  dans: 'Chess is not included in the offline copy.',
-  dmove: 'Chess is not included in the offline copy.',
-  dresign: 'Chess is not included in the offline copy.',
-  sup: 'Support is not included in the offline copy.',
-  cc: 'The content creator program is not included in the offline copy.',
-};
+function cleanLook(raw) {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return n & 0x1fff;
+}
+
+function validGuildName(raw) {
+  const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (name.length < 3 || name.length > 16) return null;
+  if (!/^[A-Za-z0-9](?:[A-Za-z0-9]| (?! ))*$/.test(name) || name.endsWith(' ')) return null;
+  return name;
+}
+
+function inBadge(idx) {
+  const x = (idx % 16) + 0.5 - 8;
+  const y = Math.floor(idx / 16) + 0.5 - 8;
+  return x * x + y * y <= 64;
+}
+
+// A guild logo is 256 characters: "." or a hex digit for one of 16 colors.
+// Only the round badge can hold color, and it needs a visible picture.
+function validGuildLogo(raw) {
+  const logo = String(raw ?? '');
+  if (!/^[.0-9a-f]{256}$/.test(logo)) return false;
+  for (let i = 0; i < 256; i++) if ((logo[i] !== '.') !== inBadge(i)) return false;
+  const counts = new Map();
+  for (let i = 0; i < 256; i++) {
+    if (!inBadge(i) || logo[i] === '.') continue;
+    counts.set(logo[i], (counts.get(logo[i]) ?? 0) + 1);
+  }
+  let bg = '.';
+  let bgN = 0;
+  for (const [c, n] of counts) if (n > bgN) ((bgN = n), (bg = c));
+  let n = 0;
+  let minX = 16;
+  let maxX = -1;
+  let minY = 16;
+  let maxY = -1;
+  for (let i = 0; i < 256; i++) {
+    if (!inBadge(i) || logo[i] === '.' || logo[i] === bg) continue;
+    n++;
+    const x = i % 16;
+    const y = Math.floor(i / 16);
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return n >= 24 && maxX - minX + 1 >= 6 && maxY - minY + 1 >= 6;
+}
+
+// A round badge logo for the seeded guilds (ids 1..10): rings of colour
+// inside the round badge, "." outside it.
+function seedLogo(id) {
+  const n = Math.max(1, Math.floor(Number(id) || 1));
+  const colors = '0123456789abcdef';
+  const ring = colors[(n * 3 + 1) % 16];
+  const mid = colors[(n * 5 + 7) % 16];
+  const core = colors[(n * 7 + 11) % 16];
+  let s = '';
+  for (let i = 0; i < 256; i++) {
+    const x = (i % 16) + 0.5 - 8;
+    const y = Math.floor(i / 16) + 0.5 - 8;
+    const d2 = x * x + y * y;
+    if (d2 > 64) s += '.';
+    else if (d2 > 42) s += ring;
+    else if (d2 > 14) s += mid;
+    else s += core;
+  }
+  return s;
+}
+
+function validConceptName(raw) {
+  const name = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  return name.length >= 2 && name.length <= 24 && /^[\p{L}\p{N}][\p{L}\p{N} '\-.!&]*$/u.test(name) ? name : null;
+}
+
+function guildNeed(level) {
+  return GUILD_LEVELS[Math.max(1, level | 0) - 1] ?? null;
+}
+
+function guildCapFor(level) {
+  return Math.min(GUILD_MAX_CAP, GUILD_BASE_CAP + GUILD_CAP_STEP * (Math.max(1, Math.min(GUILD_MAX_LEVEL, level | 0)) - 1));
+}
+
+function dayKey(d) {
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
 
 function nowMs() {
   return Date.now();
@@ -228,6 +355,10 @@ function freshState() {
     sessions: {},
     chatLog: seedChatLog(),
     chatSeq: 900000,
+    guilds: {},
+    nextGuildId: 101,
+    reports: [],
+    nextReportId: 1,
   };
 }
 
@@ -259,6 +390,18 @@ export class MockBackend {
     this.petEnts = new Map();
     this.adminTokens = new Map();
     this.startedAt = Date.now();
+    this.trades = new Map(); // active trades
+    this.tradeSeq = 0;
+    this.tradeReqs = new Map(); // target token -> request to trade
+    this.duels = new Map(); // active chess games
+    this.duelSeq = 0;
+    this.duelReqs = new Map(); // target token -> chess challenge
+    this.event = null; // current Golden Dirt or Dr. Destructor event
+    this.eventSeq = 0;
+    this.eventCount = 0;
+    this.eventNextAt = 0;
+    this.tickTimer = setInterval(() => this.slowTick(), 1000);
+    if (this.tickTimer.unref) this.tickTimer.unref();
 
     let changed = this.ensureHub();
     if (this.ensureAdminAccount()) changed = true;
@@ -285,8 +428,17 @@ export class MockBackend {
           sessions: {},
           chatLog: [],
           chatSeq: 900000,
+          guilds: {},
+          nextGuildId: 101,
+          reports: [],
+          nextReportId: 1,
           ...raw,
         };
+        if (typeof state.guilds !== 'object' || state.guilds === null || Array.isArray(state.guilds)) state.guilds = {};
+        if (!Array.isArray(state.reports)) state.reports = [];
+        if (!Number.isFinite(Number(state.nextGuildId))) state.nextGuildId = 101;
+        state.nextGuildId = Math.max(101, Math.floor(Number(state.nextGuildId) || 101));
+        if (!Number.isFinite(Number(state.nextReportId))) state.nextReportId = 1;
         if (typeof raw.world !== 'object' || raw.world === null || Array.isArray(raw.world)) state.world = {};
         if (typeof raw.sessions !== 'object' || raw.sessions === null || Array.isArray(raw.sessions)) state.sessions = {};
         if (typeof raw.accounts !== 'object' || raw.accounts === null || Array.isArray(raw.accounts)) state.accounts = {};
@@ -328,6 +480,12 @@ export class MockBackend {
     this.closed = true;
     if (this.botTimer) clearTimeout(this.botTimer);
     if (this.saveTimer) clearTimeout(this.saveTimer);
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.trades.clear();
+    this.tradeReqs.clear();
+    this.duels.clear();
+    this.duelReqs.clear();
+    this.event = null;
     if (this.petTimer) clearInterval(this.petTimer);
     for (const sess of Object.values(this.state.sessions)) {
       if (this.onlineSince.has(sess.token)) {
@@ -524,14 +682,18 @@ export class MockBackend {
     };
   }
 
-  guildBoard() {
-    const list = GUILDS.slice().sort((a, b) => b.dirt - a.dirt);
+  guildBoard(sess) {
+    const acc = this.accountOf(sess);
+    const own = this.guildOfAccount(acc);
+    const list = this.allGuildsSorted();
+    const idx = own ? list.findIndex((g) => g.id === own.id) : -1;
+    const ranked = idx >= 0 && (list[idx].broken || 0) > 0;
     return {
-      rows: list.map((g) => [g.name, '', g.members, g.dirt]),
-      x: list.map((g) => [g.id, g.level]),
+      rows: list.map((g) => [g.name, '', g.seed ? g.seed.members : (g.members || []).length, g.broken || 0]),
+      x: list.map((g) => [g.id, g.level || 1]),
       total: list.length,
-      rank: 0,
-      mine: 0,
+      rank: ranked ? idx + 1 : 0,
+      mine: ranked ? list[idx].broken || 0 : 0,
     };
   }
 
@@ -539,6 +701,51 @@ export class MockBackend {
 
   accountsList() {
     return Object.values(this.state.accounts || {});
+  }
+
+  // The account behind a signed-in session, or null for guests.
+  accountOf(sess) {
+    if (!sess || sess.guest !== false) return null;
+    const acc = this.state.accounts[sess.accountId];
+    return acc ? this.ensureAccount(acc) : null;
+  }
+
+  // Fill in the social fields on an account (friends, guild, supporter, shop).
+  ensureAccount(acc) {
+    if (!acc || typeof acc !== 'object') return acc;
+    if (!Array.isArray(acc.friends)) acc.friends = [];
+    if (!Array.isArray(acc.freq)) acc.freq = [];
+    if (!Array.isArray(acc.fsent)) acc.fsent = [];
+    if (!Array.isArray(acc.ginv)) acc.ginv = [];
+    if (!Number.isFinite(Number(acc.guildId))) acc.guildId = 0;
+    if (!acc.sup || typeof acc.sup !== 'object' || Array.isArray(acc.sup)) acc.sup = { tier: 0, look: 0, pet: '', at: 0 };
+    if (!Number.isFinite(Number(acc.sup.tier))) acc.sup.tier = 0;
+    if (!Number.isFinite(Number(acc.sup.look))) acc.sup.look = 0;
+    if (typeof acc.sup.pet !== 'string') acc.sup.pet = '';
+    if (!Number.isFinite(Number(acc.sup.at))) acc.sup.at = 0;
+    if (!Array.isArray(acc.supBuys)) acc.supBuys = [];
+    if (!Array.isArray(acc.concepts)) acc.concepts = [];
+    if (!Number.isFinite(Number(acc.nextConceptId))) acc.nextConceptId = 1;
+    if (typeof acc.creator !== 'boolean') acc.creator = acc.creator === 1 || acc.creator === true;
+    if (!Number.isFinite(Number(acc.creatorSince))) acc.creatorSince = 0;
+    if (typeof acc.ccClaim !== 'string') acc.ccClaim = '';
+    if (!acc.ccApp || typeof acc.ccApp !== 'object' || Array.isArray(acc.ccApp)) acc.ccApp = null;
+    if (!acc.pendingPay || typeof acc.pendingPay !== 'object' || Array.isArray(acc.pendingPay)) acc.pendingPay = null;
+    return acc;
+  }
+
+  suOfAccount(acc) {
+    if (!acc) return 0;
+    this.ensureAccount(acc);
+    return suTag(acc.sup.tier, acc.sup.look);
+  }
+
+  creatorOfAccount(acc) {
+    return !!(acc && acc.creator === true);
+  }
+
+  roleOfAccount(acc) {
+    return this.isAdminAccount(acc) ? 2 : 0;
   }
 
   findAccountByName(name) {
@@ -654,6 +861,7 @@ export class MockBackend {
         changed = true;
       }
     }
+    this.ensureAccount(acc);
     let sess = acc.token ? this.state.sessions[acc.token] : null;
     if (!sess || !Number.isFinite(Number(sess.id))) {
       const token = crypto.randomBytes(24).toString('base64url');
@@ -798,6 +1006,7 @@ export class MockBackend {
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
     this.tpReqs.delete(sess.token);
+    this.sessionGone(sess);
     this.announceLeave(sess);
     this.pose.delete(sess.token);
     this.removePetEntities(sess);
@@ -1117,7 +1326,7 @@ export class MockBackend {
     const now = nowMs();
     const id = String(this.state.nextAccountId++);
     const { salt, hash } = this.hashPass(pass);
-    this.state.accounts[id] = { id, name, email, salt, passHash: hash, token: sess.token, created: now, admin: false };
+    this.state.accounts[id] = this.ensureAccount({ id, name, email, salt, passHash: hash, token: sess.token, created: now, admin: false });
     sess.accountId = id;
     sess.name = name;
     sess.email = email;
@@ -1166,7 +1375,10 @@ export class MockBackend {
     this.bootstrap(ctx, true);
     this.syncPetEntities(target);
     if (wasOnline) this.announcePlayer(target);
-    else this.announceJoin(target);
+    else {
+      this.announceJoin(target);
+      this.notifyFriendsOf(target);
+    }
     this.broadcastG();
     this.scheduleSave();
   }
@@ -1375,6 +1587,10 @@ export class MockBackend {
       .map((s) => this.adminPlayerRow(s))
       .filter((p) => !query || p.name.toLowerCase().includes(query) || p.email.toLowerCase().includes(query) || String(p.id) === query)
       .sort((a, b) => Number(b.admin) - Number(a.admin) || Number(b.online) - Number(a.online) || b.lastSeen - a.lastSeen || a.name.localeCompare(b.name));
+  }
+
+  adminReports() {
+    return (Array.isArray(this.state.reports) ? this.state.reports : []).slice(-100).reverse();
   }
 
   adminStats() {
@@ -1800,6 +2016,7 @@ export class MockBackend {
     this.onlineSince.delete(sess.token);
     this.tokensOnline.delete(sess.token);
     this.tpReqs.delete(sess.token);
+    this.sessionGone(sess);
     this.announceLeave(sess);
     this.pose.delete(sess.token);
     this.removePetEntities(sess);
@@ -1857,6 +2074,45 @@ export class MockBackend {
         break;
       case 'pinfo':
         if (sess) this.handlePinfo(ctx, msg);
+        break;
+      case 'friend':
+        if (sess) this.handleFriend(ctx, msg);
+        break;
+      case 'guild':
+        if (sess) this.handleGuild(ctx, msg);
+        break;
+      case 'report':
+        if (sess) this.handleReport(ctx, msg);
+        break;
+      case 'trade':
+        if (sess) this.requestTrade(ctx, msg.name);
+        break;
+      case 'tans':
+        if (sess) this.answerTrade(ctx, msg.ok === true);
+        break;
+      case 'tready':
+        if (sess) this.tradeReady(ctx, msg);
+        break;
+      case 'toffer':
+        if (sess) this.tradeOffer(ctx, msg);
+        break;
+      case 'tcancel':
+        if (sess) this.cancelTradeOf(sess);
+        break;
+      case 'tsay':
+        if (sess) this.tradeSay(ctx, msg);
+        break;
+      case 'dask':
+        if (sess) this.requestChess(ctx, msg.name);
+        break;
+      case 'dans':
+        if (sess) this.answerChess(ctx, msg.ok === true);
+        break;
+      case 'dmove':
+        if (sess) this.chessMove(ctx, msg);
+        break;
+      case 'dresign':
+        if (sess) this.chessResign(ctx, msg);
         break;
       case 'brk':
         if (sess) this.handleBrk(ctx);
@@ -1929,7 +2185,22 @@ export class MockBackend {
         if (sess) this.handleClog(ctx);
         break;
       case 'shop':
-        if (sess) this.send(ctx.ws, { t: 'shop', d: shopInfo() });
+        if (sess) this.handleShop(ctx, msg);
+        break;
+      case 'sup':
+        if (sess) this.handleSup(ctx, msg);
+        break;
+      case 'cc':
+        if (sess) this.handleCc(ctx, msg);
+        break;
+      case 'voice':
+        if (sess) this.handleVoice(ctx);
+        break;
+      case 'evgo':
+        if (sess) this.eventGo(ctx);
+        break;
+      case 'glogo':
+        if (sess) this.handleGlogo(ctx, msg);
         break;
       case 'panel':
         if (sess && this.isAdminSession(sess)) this.send(ctx.ws, { t: 'panel', d: this.adminPanelData() });
@@ -1947,15 +2218,12 @@ export class MockBackend {
         if (sess) this.handleWarp(ctx, msg);
         break;
       case 'perf':
-      case 'voice':
       case 'room':
-      case 'evgo':
       case 'ph':
       case 'blink':
       case 'kiss':
       case 'pound':
       case 'mv':
-      case 'glogo':
       case 'lop':
       case 'lined':
       case 'ccdo':
@@ -1963,7 +2231,6 @@ export class MockBackend {
       case 'cdo':
         break;
       default:
-        if (NOT_AVAILABLE[msg.t]) this.toast(ctx.ws, NOT_AVAILABLE[msg.t]);
         break;
     }
   }
@@ -2012,7 +2279,10 @@ export class MockBackend {
     this.tokensOnline.add(sess.token);
     sess.lastSeen = nowMs();
     this.bootstrap(ctx, !!msg.back);
-    if (!wasOnline) this.announceJoin(sess);
+    if (!wasOnline) {
+      this.announceJoin(sess);
+      this.notifyFriendsOf(sess);
+    }
     this.scheduleSave();
     this.broadcastG();
   }
@@ -2038,7 +2308,7 @@ export class MockBackend {
       left: this.leftCount(),
       on: this.onlineCount(),
       now: nowMs(),
-      voice: false,
+      voice: sess.guest === false,
     });
 
     const b = this.playerBoard('b', sess, '');
@@ -2049,10 +2319,15 @@ export class MockBackend {
       mine: b.mine,
     });
 
-    this.send(ws, { t: 'tag' });
-    this.send(ws, { t: 'shop', d: shopInfo() });
+    const bOwn = this.guildOfSess(sess);
+    const bAcc = this.accountOf(sess);
+    this.send(ws, { t: 'tag', g: bOwn ? bOwn.id : 0, cr: this.creatorOfAccount(bAcc) ? 1 : 0, gl: 0, su: this.suOfAccount(bAcc) });
+    this.send(ws, { t: 'shop', d: this.shopInfo(sess) });
+    this.send(ws, this.supMessage(sess));
     this.send(ws, this.petBagFor(sess));
-    this.send(ws, { t: 'friends', list: [], req: [], sent: [] });
+    this.send(ws, this.friendsMessage(sess));
+    const bDuel = this.duelOfToken(sess.token);
+    if (bDuel) this.send(ws, this.duelPayloadFor(bDuel, sess.token));
     this.send(ws, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
     this.send(ws, { t: 'lays', l: sess.lays, n: LAYOUT_COUNT });
     this.send(ws, this.gMessage());
@@ -2177,6 +2452,7 @@ export class MockBackend {
     if (!plan) return;
     const dist = Math.hypot(px - (plan.x + 0.5), py - (plan.y + 0.5));
     if (dist > plan.reach + plan.seek + 3) return; // out of reach
+    if (this.event && this.hitEvent(sess, plan, px, py, dist)) return;
     const broken = this.carveCells(plan.tiles);
     const pieces = broken.length / 2;
     if (pieces < 1) return;
@@ -2187,6 +2463,11 @@ export class MockBackend {
     me.dirt = Math.max(0, Math.floor(Number(me.dirt) || 0)) + gain;
     me.life = Math.max(0, Math.floor(Number(me.life) || 0)) + gain;
     me.broken = Math.max(0, Math.floor(Number(me.broken) || 0)) + pieces;
+    const ownGuild = this.guildOfSess(sess);
+    if (ownGuild) {
+      ownGuild.xp = Math.max(0, Math.floor(Number(ownGuild.xp) || 0)) + pieces;
+      ownGuild.broken = Math.max(0, Math.floor(Number(ownGuild.broken) || 0)) + pieces;
+    }
     const key = plan.toolId || 'hand';
     if (!sess.brkBy || typeof sess.brkBy !== 'object') sess.brkBy = {};
     sess.brkBy[key] = (Number(sess.brkBy[key]) || 0) + pieces;
@@ -2260,7 +2541,9 @@ export class MockBackend {
   // colour, role, the clothes they wear and the tool in their hand.
   playerInfo(sess) {
     const me = sess.me || {};
-    return {
+    const acc = this.accountOf(sess);
+    const ownGuild = this.guildOfSess(sess);
+    const info = {
       id: sess.id,
       name: sess.name,
       cc: sess.cc || '',
@@ -2268,7 +2551,13 @@ export class MockBackend {
       role: this.isAdminSession(sess) ? 2 : 0,
       tool: me.tool ?? null,
       worn: { ...(me.worn || {}) },
+      su: this.suOfAccount(acc),
+      g: ownGuild ? ownGuild.id : 0,
+      gl: 0,
+      cr: this.creatorOfAccount(acc) ? 1 : 0,
     };
+    if (this.event && this.event.k === 'boss' && this.event.bossToken === sess.token) info.boss = true;
+    return info;
   }
 
   // Speed, facing and action bits the game page sends with its position.
@@ -2451,6 +2740,13 @@ export class MockBackend {
     this.scheduleSave();
   }
 
+  setTradePref(ctx, sess, off) {
+    sess.tradeoff = !!off;
+    this.sendSession(sess, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
+    this.sysChat(ctx.ws, off ? 'Trade requests to you are now off.' : 'Trade requests to you are now on.');
+    this.scheduleSave();
+  }
+
   // The "Teleports to me" setting in the settings window.
   handlePrefs(ctx, msg) {
     const sess = ctx.player;
@@ -2479,6 +2775,628 @@ export class MockBackend {
     const ty = Math.max(23, Math.min(TILE_Y - 1, y));
     this.teleportPlayer(sess, Math.round((tx + 0.5) * SUB), Math.round((ty + 0.2) * SUB));
     this.scheduleSave();
+  }
+
+  // ---------------------------------------------------------------- friends
+
+  accountSession(acc) {
+    if (!acc || !acc.token) return null;
+    const sess = this.state.sessions[acc.token];
+    return sess && sess.guest === false && String(sess.accountId) === String(acc.id) ? sess : null;
+  }
+
+  friendEntry(acc, id) {
+    const other = this.state.accounts[String(id)];
+    if (!other) return null;
+    this.ensureAccount(other);
+    const sess = this.accountSession(other);
+    const on = !!(sess && this.tokensOnline.has(sess.token));
+    return {
+      id: String(other.id),
+      name: other.name,
+      cc: (sess && sess.cc) || 'US',
+      on,
+      role: this.roleOfAccount(other),
+      su: this.suOfAccount(other),
+      seen: on ? nowMs() : (sess && sess.lastSeen) || other.created || nowMs(),
+    };
+  }
+
+  friendsMessage(sess) {
+    const acc = this.accountOf(sess);
+    if (!acc) return { t: 'friends', list: [], req: [], sent: [] };
+    const keep = (list) => list.filter((id) => this.state.accounts[String(id)]);
+    acc.friends = keep(acc.friends);
+    acc.freq = keep(acc.freq);
+    acc.fsent = keep(acc.fsent);
+    const list = acc.friends
+      .map((id) => this.friendEntry(acc, id))
+      .filter(Boolean)
+      .map(({ id, ...row }) => row);
+    const req = acc.freq
+      .map((id) => this.friendEntry(acc, id))
+      .filter(Boolean)
+      .map((row) => [row.name, row.cc]);
+    const sent = acc.fsent
+      .map((id) => this.state.accounts[String(id)]?.name)
+      .filter(Boolean);
+    return { t: 'friends', list, req, sent };
+  }
+
+  sendFriends(sess) {
+    if (sess) this.sendSession(sess, this.friendsMessage(sess));
+  }
+
+  // Tell a player's friends that they came online or left.
+  notifyFriendsOf(sess) {
+    const acc = this.accountOf(sess);
+    if (!acc) return;
+    for (const id of acc.friends) {
+      const other = this.state.accounts[String(id)];
+      const otherSess = other ? this.accountSession(other) : null;
+      if (otherSess && this.tokensOnline.has(otherSess.token)) this.sendFriends(otherSess);
+    }
+  }
+
+  friendStatus(sess, targetAcc) {
+    const acc = this.accountOf(sess);
+    if (!acc || !targetAcc) return 'no';
+    this.ensureAccount(targetAcc);
+    if (acc.friends.includes(targetAcc.id)) return 'yes';
+    if (acc.fsent.includes(targetAcc.id)) return 'sent';
+    if (acc.freq.includes(targetAcc.id)) return 'got';
+    return 'no';
+  }
+
+  handleFriend(ctx, msg) {
+    const sess = ctx.player;
+    const acc = this.accountOf(sess);
+    if (!acc) {
+      this.toast(ctx.ws, 'Make an account to add friends. It is free and keeps everything you have.');
+      return;
+    }
+    const action = String(msg.a || '');
+    const name = String(msg.name || '').trim().replace(/\*+$/, '');
+    if (!name) return;
+    const other = this.findAccountByName(name);
+    if (!other) {
+      this.toast(ctx.ws, `Player not found: ${name} (friends are for accounts).`);
+      return;
+    }
+    this.ensureAccount(other);
+    if (other.id === acc.id) {
+      this.toast(ctx.ws, 'That is you.');
+      return;
+    }
+    const drop = (list, id) => list.filter((x) => String(x) !== String(id));
+    let changed = false;
+    const otherSess = this.accountSession(other);
+    const otherOnline = !!(otherSess && this.tokensOnline.has(otherSess.token));
+    if (action === 'add') {
+      if (acc.friends.includes(other.id)) {
+        this.toast(ctx.ws, `You and ${other.name} are already friends.`);
+        return;
+      }
+      if (acc.fsent.includes(other.id)) {
+        this.toast(ctx.ws, `You already asked ${other.name}.`);
+        return;
+      }
+      if (acc.freq.includes(other.id)) {
+        // They already asked: adding them accepts the request.
+        acc.freq = drop(acc.freq, other.id);
+        other.fsent = drop(other.fsent, acc.id);
+        acc.friends.push(other.id);
+        other.friends.push(acc.id);
+        this.toast(ctx.ws, `You and ${other.name} are now friends.`);
+        if (otherOnline) this.sendSession(otherSess, { t: 'toast', m: `${acc.name} accepted your friend request.` });
+      } else {
+        acc.fsent.push(other.id);
+        other.freq.push(acc.id);
+        this.toast(ctx.ws, `Friend request sent to ${other.name}.`);
+        if (otherOnline) this.sendSession(otherSess, { t: 'toast', m: `${acc.name} wants to be your friend.` });
+      }
+      changed = true;
+    } else if (action === 'accept') {
+      if (!acc.freq.includes(other.id)) {
+        this.toast(ctx.ws, `${other.name} did not ask to be friends.`);
+        return;
+      }
+      acc.freq = drop(acc.freq, other.id);
+      other.fsent = drop(other.fsent, acc.id);
+      if (!acc.friends.includes(other.id)) acc.friends.push(other.id);
+      if (!other.friends.includes(acc.id)) other.friends.push(acc.id);
+      this.toast(ctx.ws, `You and ${other.name} are now friends.`);
+      if (otherOnline) this.sendSession(otherSess, { t: 'toast', m: `${acc.name} accepted your friend request.` });
+      changed = true;
+    } else if (action === 'deny') {
+      if (!acc.freq.includes(other.id)) return;
+      acc.freq = drop(acc.freq, other.id);
+      other.fsent = drop(other.fsent, acc.id);
+      changed = true;
+    } else if (action === 'remove') {
+      const had = acc.friends.includes(other.id) || acc.fsent.includes(other.id) || acc.freq.includes(other.id);
+      if (!had) return;
+      acc.friends = drop(acc.friends, other.id);
+      acc.fsent = drop(acc.fsent, other.id);
+      acc.freq = drop(acc.freq, other.id);
+      other.friends = drop(other.friends, acc.id);
+      other.fsent = drop(other.fsent, acc.id);
+      other.freq = drop(other.freq, acc.id);
+      this.toast(ctx.ws, `Removed ${other.name}.`);
+      changed = true;
+    } else {
+      return;
+    }
+    if (changed) {
+      this.sendFriends(sess);
+      if (otherOnline) this.sendFriends(otherSess);
+      this.scheduleSave();
+    }
+  }
+
+  // ---------------------------------------------------------------- guilds
+
+  guildOfAccount(acc) {
+    if (!acc) return null;
+    this.ensureAccount(acc);
+    const g = acc.guildId ? this.state.guilds[String(acc.guildId)] : null;
+    return g && Array.isArray(g.members) && g.members.some((id) => String(id) === String(acc.id)) ? g : null;
+  }
+
+  guildOfSess(sess) {
+    return this.guildOfAccount(this.accountOf(sess));
+  }
+
+  guildLeaderAccount(g) {
+    return this.state.accounts[String(g.leaderId)] || null;
+  }
+
+  guildExtra(g) {
+    const lead = this.guildLeaderAccount(g);
+    if (!lead) return 0;
+    this.ensureAccount(lead);
+    return SUPPORT_PLACES[lead.sup.tier] || 0;
+  }
+
+  guildCap(g) {
+    return guildCapFor(g.level || 1) + this.guildExtra(g);
+  }
+
+  allGuildsSorted() {
+    const rows = [];
+    for (const sg of GUILDS) rows.push({ id: sg.id, name: sg.name, logo: seedLogo(sg.id), level: sg.level, xp: 0, broken: sg.dirt, members: [], seed: sg, created: Date.UTC(2026, 2, 1) });
+    for (const g of Object.values(this.state.guilds)) {
+      if (!g || !Array.isArray(g.members)) continue;
+      rows.push({ id: g.id, name: g.name, logo: g.logo || '', level: g.level || 1, xp: g.xp || 0, broken: g.broken || 0, members: g.members, created: g.created || nowMs() });
+    }
+    rows.sort((a, b) => b.broken - a.broken || a.name.localeCompare(b.name));
+    return rows;
+  }
+
+  guildWire(g, viewerAcc, view = false) {
+    const sorted = this.allGuildsSorted();
+    const rank = sorted.findIndex((x) => x.id === g.id) + 1;
+    const leader = this.guildLeaderAccount(g);
+    const tier = leader ? this.ensureAccount(leader).sup.tier || 0 : 0;
+    const extra = SUPPORT_PLACES[tier] || 0;
+    const base = guildCapFor(g.level || 1);
+    const members = [];
+    for (const id of g.members || []) {
+      const a = this.state.accounts[String(id)];
+      if (!a) continue;
+      this.ensureAccount(a);
+      const sess = this.accountSession(a);
+      const on = !!(sess && this.tokensOnline.has(sess.token));
+      members.push({
+        name: a.name,
+        cc: (sess && sess.cc) || 'US',
+        role: this.roleOfAccount(a),
+        su: this.suOfAccount(a),
+        cr: this.creatorOfAccount(a) ? 1 : 0,
+        leader: String(a.id) === String(g.leaderId),
+        on,
+        broken: Math.max(0, Math.floor(Number(sess && sess.me ? sess.me.broken : 0) || 0)),
+      });
+    }
+    members.sort((a, b) => Number(b.leader) - Number(a.leader) || Number(b.on) - Number(a.on) || b.broken - a.broken || a.name.localeCompare(b.name));
+    return {
+      id: g.id,
+      name: g.name,
+      logo: g.logo || '',
+      level: g.level || 1,
+      xp: g.xp || 0,
+      cap: base + extra,
+      extra,
+      broken: g.broken || 0,
+      rank: rank > 0 ? rank : 0,
+      leader: leader ? leader.name : '-',
+      created: g.created || nowMs(),
+      lead: !!(viewerAcc && String(g.leaderId) === String(viewerAcc.id)),
+      mine: !!(viewerAcc && (g.members || []).some((id) => String(id) === String(viewerAcc.id))),
+      members,
+      nameNext: Number(g.nameNext) || 0,
+      logoNext: Number(g.logoNext) || 0,
+    };
+  }
+
+  guildInvites(acc) {
+    if (!acc) return [];
+    this.ensureAccount(acc);
+    const out = [];
+    for (const inv of acc.ginv) {
+      const g = this.state.guilds[String(inv.id)];
+      if (!g) continue;
+      out.push([g.id, g.name, g.logo || '', inv.by || '']);
+    }
+    return out;
+  }
+
+  sendGuildState(sess) {
+    const acc = this.accountOf(sess);
+    const g = this.guildOfAccount(acc);
+    this.sendSession(sess, { t: 'guild', g: g ? this.guildWire(g, acc) : null, inv: this.guildInvites(acc) });
+  }
+
+  broadcastGuild(g) {
+    for (const id of g.members || []) {
+      const a = this.state.accounts[String(id)];
+      const sess = a ? this.accountSession(a) : null;
+      if (sess && this.tokensOnline.has(sess.token)) this.sendGuildState(sess);
+    }
+  }
+
+  announceGuildLogo(g) {
+    this.broadcast({ t: 'glogo', g: [[g.id, g.name, g.logo || '', 0]] });
+  }
+
+  sendTag(sess) {
+    const acc = this.accountOf(sess);
+    const g = this.guildOfSess(sess);
+    this.sendSession(sess, {
+      t: 'tag',
+      g: g ? g.id : 0,
+      cr: this.creatorOfAccount(acc) ? 1 : 0,
+      gl: 0,
+      su: this.suOfAccount(acc),
+    });
+  }
+
+  guildAddMember(g, acc) {
+    if (!g.members.some((id) => String(id) === String(acc.id))) g.members.push(acc.id);
+    acc.guildId = g.id;
+    acc.ginv = acc.ginv.filter((inv) => String(inv.id) !== String(g.id));
+    const sess = this.accountSession(acc);
+    if (sess) {
+      this.sendTag(sess);
+      this.announcePlayer(sess);
+    }
+  }
+
+  guildRemoveMember(g, acc) {
+    g.members = g.members.filter((id) => String(id) !== String(acc.id));
+    if (String(acc.guildId) === String(g.id)) acc.guildId = 0;
+    const sess = this.accountSession(acc);
+    if (sess) {
+      this.sendTag(sess);
+      this.announcePlayer(sess);
+    }
+  }
+
+  guildChatTo(g, out) {
+    for (const id of g.members || []) {
+      const a = this.state.accounts[String(id)];
+      const sess = a ? this.accountSession(a) : null;
+      if (sess && this.tokensOnline.has(sess.token)) this.sendSession(sess, out);
+    }
+  }
+
+  handleGuild(ctx, msg) {
+    const sess = ctx.player;
+    const acc = this.accountOf(sess);
+    const action = String(msg.a || 'get');
+    const say = (text) => this.toast(ctx.ws, text);
+    if (action === 'view') {
+      const id = Number(msg.id);
+      const g = this.state.guilds[String(id)];
+      if (g && Array.isArray(g.members)) {
+        this.send(ctx.ws, { t: 'guild', view: true, g: this.guildWire(g, acc, true) });
+        return;
+      }
+      const sg = GUILDS.find((x) => x.id === id);
+      if (sg) {
+        const sorted = this.allGuildsSorted();
+        const rank = sorted.findIndex((x) => x.id === sg.id) + 1;
+        this.send(ctx.ws, {
+          t: 'guild',
+          view: true,
+          g: {
+            id: sg.id, name: sg.name, logo: seedLogo(sg.id), level: sg.level, xp: 0, cap: guildCapFor(sg.level), extra: 0, broken: sg.dirt,
+            rank, leader: '-', created: Date.UTC(2026, 2, 1), lead: false, mine: false, members: [], nameNext: 0, logoNext: 0,
+          },
+        });
+        return;
+      }
+      this.send(ctx.ws, { t: 'guild', view: true, g: null });
+      return;
+    }
+    if (action === 'get') {
+      this.sendGuildState(sess);
+      return;
+    }
+    if (!acc) {
+      say('Guilds are for accounts: make an account first.');
+      this.sendGuildState(sess);
+      return;
+    }
+    const g = this.guildOfAccount(acc);
+    const now = nowMs();
+    if (action === 'create') {
+      if (g) return say('You are already in a guild.');
+      const name = validGuildName(msg.name);
+      if (!name) return say('A guild name: 3 to 16 letters, digits or spaces.');
+      if (!validGuildLogo(msg.logo)) return say('Draw something on your badge: at least 24 squares in another colour than its background, 6 wide and 6 tall.');
+      const taken = Object.values(this.state.guilds).some((x) => String(x.name).toLowerCase() === name.toLowerCase()) || GUILDS.some((x) => x.name.toLowerCase() === name.toLowerCase());
+      if (taken) return say('That guild name is taken.');
+      if (Math.floor(Number(sess.me.dirt) || 0) < GUILD_FOUND_COST) return say(`Founding a guild costs ${fmtNum(GUILD_FOUND_COST)} dirt.`);
+      sess.me.dirt = Math.floor(Number(sess.me.dirt) || 0) - GUILD_FOUND_COST;
+      this.sendSession(sess, { t: 'me', me: { dirt: sess.me.dirt } });
+      const id = this.state.nextGuildId++;
+      const ng = { id, name, logo: String(msg.logo), level: 1, xp: 0, broken: 0, created: now, leaderId: acc.id, members: [acc.id], nameNext: 0, logoNext: 0 };
+      this.state.guilds[String(id)] = ng;
+      acc.ginv = acc.ginv.filter((inv) => String(inv.id) !== String(id));
+      this.guildAddMember(ng, acc);
+      this.announceGuildLogo(ng);
+      this.broadcastGuild(ng);
+      say(`Founded ${name}!`);
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'accept' || action === 'decline') {
+      if (g) return say('Leave your guild first.');
+      const id = Number(msg.id);
+      const inv = acc.ginv.find((x) => Number(x.id) === id);
+      if (!inv) return say('That invitation is gone.');
+      const target = this.state.guilds[String(id)];
+      acc.ginv = acc.ginv.filter((x) => Number(x.id) !== id);
+      if (action === 'decline' || !target) {
+        this.sendGuildState(sess);
+        this.scheduleSave();
+        return;
+      }
+      if (target.members.length >= this.guildCap(target)) {
+        say(`${target.name} is full right now.`);
+        this.sendGuildState(sess);
+        return;
+      }
+      this.guildAddMember(target, acc);
+      this.guildChatTo(target, { t: 'chat', from: '', cc: '', m: `${acc.name} joined the guild.`, sys: true, ch: 1, id: ++this.state.chatSeq });
+      this.broadcastGuild(target);
+      say(`You joined ${target.name}!`);
+      this.scheduleSave();
+      return;
+    }
+    if (!g) {
+      say('You are not in a guild.');
+      this.sendGuildState(sess);
+      return;
+    }
+    const isLead = String(g.leaderId) === String(acc.id);
+    if (action === 'invite') {
+      const name = String(msg.name || '').trim().replace(/\*+$/, '');
+      const target = this.findAccountByName(name);
+      if (!target) return say(`Player not found: ${name} (guilds are for accounts).`);
+      this.ensureAccount(target);
+      if (String(target.id) === String(acc.id)) return say('That is you.');
+      if (this.guildOfAccount(target)) return say(`${target.name} is already in a guild.`);
+      if (target.ginv.some((x) => String(x.id) === String(g.id))) return say(`You already invited ${target.name}.`);
+      target.ginv.push({ id: g.id, by: acc.name, at: now });
+      const tsess = this.accountSession(target);
+      if (tsess && this.tokensOnline.has(tsess.token)) {
+        this.sendSession(tsess, { t: 'toast', m: `${acc.name} invited you to ${g.name}.` });
+        this.sendGuildState(tsess);
+      }
+      say(`Invited ${target.name} to ${g.name}.`);
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'leave') {
+      if (isLead && g.members.length > 1) return say('Make someone else the leader first.');
+      const name = g.name;
+      this.guildRemoveMember(g, acc);
+      if (g.members.length === 0) {
+        // The last member left: the guild is gone.
+        delete this.state.guilds[String(g.id)];
+        say(`You left ${name}. The guild is gone.`);
+      } else {
+        this.broadcastGuild(g);
+        this.guildChatTo(g, { t: 'chat', from: '', cc: '', m: `${acc.name} left the guild.`, sys: true, ch: 1, id: ++this.state.chatSeq });
+        say(`You left ${name}.`);
+      }
+      this.sendGuildState(sess);
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'disband') {
+      if (!isLead) return say('Only the leader can disband the guild.');
+      const name = g.name;
+      const former = [...g.members];
+      for (const id of former) {
+        const a = this.state.accounts[String(id)];
+        if (a) this.guildRemoveMember(g, a);
+      }
+      delete this.state.guilds[String(g.id)];
+      for (const id of former) {
+        const a = this.state.accounts[String(id)];
+        const s = a ? this.accountSession(a) : null;
+        if (!s || !this.tokensOnline.has(s.token)) continue;
+        if (a !== acc) this.notifyPlayer(s, `${name} was disbanded by the leader.`);
+        this.sendGuildState(s);
+      }
+      say(`${name} was disbanded.`);
+      this.scheduleSave();
+      return;
+    }
+    if (!isLead) {
+      if (action === 'up' || action === 'kick' || action === 'lead' || action === 'rename' || action === 'logo') {
+        return say('Only the leader can do that.');
+      }
+    }
+    if (action === 'kick' || action === 'lead') {
+      const name = String(msg.name || '').trim().replace(/\*+$/, '');
+      const target = this.memberAccountByName(g, name);
+      if (!target) return say(`Player not found in your guild: ${name}.`);
+      if (String(target.id) === String(g.leaderId)) return say('That is the leader.');
+      if (action === 'kick') {
+        this.guildRemoveMember(g, target);
+        const ts = this.accountSession(target);
+        if (ts) {
+          this.sendGuildState(ts);
+          this.notifyPlayer(ts, `You were removed from ${g.name}.`);
+        }
+        say(`Removed ${target.name} from ${g.name}.`);
+        this.broadcastGuild(g);
+      } else {
+        g.leaderId = target.id;
+        say(`${target.name} is the new leader of ${g.name}.`);
+        this.broadcastGuild(g);
+        const ts = this.accountSession(target);
+        if (ts) this.notifyPlayer(ts, `You are the leader of ${g.name} now.`);
+      }
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'rename') {
+      const name = validGuildName(msg.name);
+      if (!name) return say('A guild name: 3 to 16 letters, digits or spaces.');
+      if ((Number(g.nameNext) || 0) > now) return say('You can rename the guild once a week.');
+      if (name.toLowerCase() !== String(g.name).toLowerCase()) {
+        const taken = Object.values(this.state.guilds).some((x) => x.id !== g.id && String(x.name).toLowerCase() === name.toLowerCase()) || GUILDS.some((x) => x.name.toLowerCase() === name.toLowerCase());
+        if (taken) return say('That guild name is taken.');
+      }
+      g.name = name;
+      g.nameNext = now + GUILD_CHANGE_MS;
+      this.announceGuildLogo(g);
+      this.broadcastGuild(g);
+      say(`The guild is called ${name} now.`);
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'logo') {
+      if (!validGuildLogo(msg.logo)) return say('Draw something on your badge: at least 24 squares in another colour than its background, 6 wide and 6 tall.');
+      if ((Number(g.logoNext) || 0) > now) return say('You can change the logo once a week.');
+      g.logo = String(msg.logo);
+      g.logoNext = now + GUILD_CHANGE_MS;
+      this.announceGuildLogo(g);
+      this.broadcastGuild(g);
+      say('The guild logo is saved.');
+      this.scheduleSave();
+      return;
+    }
+    if (action === 'up') {
+      const to = Number(msg.to);
+      if (to !== (g.level || 1) + 1) return say('That level is not next.');
+      const lv = guildNeed(g.level || 1);
+      if (!lv) return say('Your guild is at the top level.');
+      if ((g.xp || 0) < lv.need) return say(`Your guild needs ${fmtNum(lv.need - (g.xp || 0))} more dirt broken to level up.`);
+      if (Math.floor(Number(sess.me.dirt) || 0) < lv.cost) return say(`You need ${fmtNum(lv.cost)} dirt to level the guild up.`);
+      sess.me.dirt = Math.floor(Number(sess.me.dirt) || 0) - lv.cost;
+      g.level = to;
+      this.sendSession(sess, { t: 'me', me: { dirt: sess.me.dirt } });
+      this.broadcastGuild(g);
+      this.guildChatTo(g, { t: 'chat', from: '', cc: '', m: `${g.name} is level ${to} now!`, sys: true, ch: 1, id: ++this.state.chatSeq });
+      this.scheduleSave();
+      return;
+    }
+    say('That guild action is not known.');
+  }
+
+  memberAccountByName(g, name) {
+    const want = String(name || '').toLowerCase();
+    if (!want) return null;
+    for (const id of g.members || []) {
+      const a = this.state.accounts[String(id)];
+      if (a && String(a.name).toLowerCase() === want) return a;
+    }
+    return null;
+  }
+
+  handleGlogo(ctx, msg) {
+    const ids = Array.isArray(msg.ids) ? msg.ids.slice(0, 100) : [];
+    const out = [];
+    for (const raw of ids) {
+      const id = Number(raw);
+      const g = this.state.guilds[String(id)];
+      if (g) {
+        out.push([g.id, g.name, g.logo || '', 0]);
+        continue;
+      }
+      const sg = GUILDS.find((x) => x.id === id);
+      if (sg) out.push([sg.id, sg.name, seedLogo(sg.id), 0]);
+    }
+    if (out.length) this.send(ctx.ws, { t: 'glogo', g: out });
+  }
+
+  // ---------------------------------------------------------------- reports and private messages
+
+  handleReport(ctx, msg) {
+    const sess = ctx.player;
+    const target = String(msg.name || '').trim().slice(0, 40);
+    const why = String(msg.why || '').trim().slice(0, 80);
+    if (!target) return;
+    const now = nowMs();
+    const report = { id: this.state.nextReportId++, at: now, from: sess.name, fromId: sess.id, target, why };
+    this.state.reports.push(report);
+    if (this.state.reports.length > 500) this.state.reports.splice(0, this.state.reports.length - 500);
+    this.toast(ctx.ws, 'Thank you. The moderators will look at it.');
+    const note = { t: 'chat', from: '', cc: '', m: `Report from ${sess.name} about ${target}: ${why || '(no reason given)'}`, sys: true, id: ++this.state.chatSeq };
+    for (const c of this.clients) {
+      if (c.player && this.isAdminSession(c.player) && c.player !== sess) this.send(c.ws, note);
+    }
+    this.scheduleSave();
+  }
+
+  sendPrivate(sess, target, text) {
+    const m = String(text || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, MAX_CHAT);
+    if (!m) return false;
+    if (!target) {
+      this.sysChatTo(sess, 'Player not found or not online.');
+      return false;
+    }
+    const gA = this.guildOfSess(sess);
+    const gB = this.guildOfSess(target);
+    const accA = this.accountOf(sess);
+    const accB = this.accountOf(target);
+    this.sendSession(target, {
+      t: 'pm', mine: false, from: sess.name, cc: sess.cc, g: gA ? gA.id : 0,
+      role: this.isAdminSession(sess) ? 2 : 0, su: this.suOfAccount(accA), m,
+    });
+    this.sendSession(sess, {
+      t: 'pm', mine: true, to: target.name, cc: target.cc, g: gB ? gB.id : 0,
+      role: this.isAdminSession(target) ? 2 : 0, su: this.suOfAccount(accB), m,
+    });
+    sess.pmTo = target.name;
+    target.pmTo = sess.name;
+    this.scheduleSave();
+    return true;
+  }
+
+  // ---------------------------------------------------------------- voice chat
+
+  voicePeer(token) {
+    const sess = this.state.sessions[String(token || '')];
+    if (!sess || sess.guest !== false) return null;
+    this.ensureAccount(this.state.accounts[sess.accountId]);
+    return { id: sess.id, name: sess.name, token: sess.token };
+  }
+
+  handleVoice(ctx) {
+    const sess = ctx.player;
+    if (!sess) return;
+    if (sess.guest !== false) {
+      this.send(ctx.ws, { t: 'voice', no: 'guest' });
+      return;
+    }
+    this.send(ctx.ws, { t: 'voice', url: '/voice-ws', token: sess.token });
   }
 
   // ---------------------------------------------------------------- chat
@@ -2510,20 +3428,943 @@ export class MockBackend {
       return;
     }
 
-    if (channel === 1) {
-      this.send(ctx.ws, { t: 'chat', from: '', cc: '', m: 'You are not in a guild.', sys: true, id: ++this.state.chatSeq });
-      return;
-    }
-
+    const acc = this.accountOf(sess);
     const role = this.isAdminSession(sess) ? 2 : 0;
-    const out = { t: 'chat', from: sess.name, cc: sess.cc, m, id: sess.id, ...(role ? { role } : {}) };
-    if (channel === 2) {
-      // Friends channel: no friends are online in the mock, so echo to the sender.
-      this.send(ctx.ws, { ...out, ch: 2 });
+    const g = this.guildOfSess(sess);
+    const su = this.suOfAccount(acc);
+    if (channel === 1) {
+      if (!g) {
+        this.sysChat(ctx.ws, 'You are not in a guild.');
+        return;
+      }
+      const out = { t: 'chat', from: sess.name, cc: sess.cc, m, id: ++this.state.chatSeq, ch: 1, g: g.id, su, ...(role ? { role } : {}) };
+      this.guildChatTo(g, out);
       return;
     }
+    if (channel === 2) {
+      const out = { t: 'chat', from: sess.name, cc: sess.cc, m, id: ++this.state.chatSeq, ch: 2, g: g ? g.id : 0, su, ...(role ? { role } : {}) };
+      const targets = new Set([sess.token]);
+      if (acc) {
+        for (const id of acc.friends) {
+          const a = this.state.accounts[String(id)];
+          const s = a ? this.accountSession(a) : null;
+          if (s) targets.add(s.token);
+        }
+      }
+      for (const token of targets) {
+        const s = this.state.sessions[token];
+        if (s && this.tokensOnline.has(s.token)) this.sendSession(s, out);
+      }
+      return;
+    }
+    const out = { t: 'chat', from: sess.name, cc: sess.cc, m, id: sess.id, su, ...(g ? { g: g.id } : {}), ...(role ? { role } : {}) };
     this.recordChat(out);
     this.broadcast(out);
+  }
+
+  // ---------------------------------------------------------------- trading
+
+  spareCount(sess, id) {
+    const me = sess.me || {};
+    const owned = Math.floor(Number(me.items && me.items[id]) || 0);
+    let used = me.tool === id ? 1 : 0;
+    if (me.worn && typeof me.worn === 'object') for (const v of Object.values(me.worn)) if (v === id) used += 1;
+    if (Array.isArray(me.active)) for (const v of me.active) if (v === id) used += 1;
+    return Math.max(0, owned - used);
+  }
+
+  sanitizeOffer(sess, raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    for (const [id, n] of Object.entries(raw)) {
+      if (!itemInfo(id)) return null;
+      const count = Math.floor(Number(n));
+      if (!Number.isFinite(count)) return null;
+      if (count < 1) continue;
+      if (count > this.spareCount(sess, id)) return null;
+      out[id] = count;
+    }
+    return out;
+  }
+
+  findTradeOf(token) {
+    for (const tr of this.trades.values()) if (tr.a.token === token || tr.b.token === token) return tr;
+    return null;
+  }
+
+  tradeStateFor(tr, token) {
+    const mineA = token === tr.a.token;
+    const other = mineA ? tr.b : tr.a;
+    return {
+      t: 'ts',
+      with: other.name,
+      lock: !!tr.lock,
+      wait: tr.lock ? Math.max(0, tr.lockUntil - nowMs()) : 0,
+      mine: { items: { ...(mineA ? tr.offerA : tr.offerB) } },
+      theirs: { items: { ...(mineA ? tr.offerB : tr.offerA) } },
+      low: { ...(mineA ? tr.lowForA : tr.lowForB) },
+      ready: mineA ? [!!tr.readyA, !!tr.readyB] : [!!tr.readyB, !!tr.readyA],
+    };
+  }
+
+  sendTrade(tr) {
+    for (const side of [tr.a, tr.b]) {
+      const sess = this.state.sessions[side.token];
+      if (sess && this.tokensOnline.has(sess.token)) this.sendSession(sess, this.tradeStateFor(tr, side.token));
+    }
+  }
+
+  requestTrade(ctx, rawName) {
+    const sess = ctx.player;
+    const name = String(rawName || '').trim();
+    const fail = (m) => this.toast(ctx.ws, m);
+    if (!name) return fail('Choose a player to trade with.');
+    if (sess.guest !== false) return fail('Make an account to trade. It is free and keeps everything you have.');
+    const target = this.findSessionByName(name);
+    if (!target) return fail(`Player not found: ${name}.`);
+    if (target.token === sess.token) return fail('You cannot trade with yourself.');
+    if (target.guest !== false) return fail(`${target.name} is a guest: they need an account first.`);
+    if (!this.tokensOnline.has(target.token)) return fail(`${target.name} is not online.`);
+    if (this.findTradeOf(sess.token)) return fail('You are already in a trade.');
+    if (this.findTradeOf(target.token)) return fail(`${target.name} is already trading.`);
+    if (target.tradeoff === true) return fail(`${target.name} has trade requests turned off.`);
+    this.tradeReqs.set(target.token, { from: sess.token, name: sess.name, at: nowMs() });
+    this.sendSession(target, { t: 'tq', from: sess.name });
+    fail(`Trade request sent to ${target.name}.`);
+    return true;
+  }
+
+  answerTrade(ctx, ok) {
+    const sess = ctx.player;
+    const req = this.tradeReqs.get(sess.token);
+    if (!req) return this.toast(ctx.ws, 'There is no trade request to answer.');
+    this.tradeReqs.delete(sess.token);
+    const from = this.state.sessions[req.from];
+    if (!ok) {
+      if (from && this.tokensOnline.has(from.token)) this.notifyPlayer(from, `${sess.name} declined the trade.`);
+      return;
+    }
+    if (!from || !this.tokensOnline.has(from.token)) return this.toast(ctx.ws, `${req.name || 'That player'} is no longer online.`);
+    if (this.findTradeOf(from.token) || this.findTradeOf(sess.token)) return this.toast(ctx.ws, 'One of you is already trading.');
+    const tr = {
+      id: ++this.tradeSeq,
+      a: { token: from.token, name: from.name },
+      b: { token: sess.token, name: sess.name },
+      offerA: {}, offerB: {}, readyA: false, readyB: false,
+      lock: false, lockUntil: 0, lowForA: {}, lowForB: {}, at: nowMs(),
+    };
+    this.trades.set(tr.id, tr);
+    this.sendTrade(tr);
+  }
+
+  tradeOffer(ctx, msg) {
+    const sess = ctx.player;
+    const tr = this.findTradeOf(sess.token);
+    if (!tr) return;
+    const isA = tr.a.token === sess.token;
+    const offer = this.sanitizeOffer(sess, msg.items);
+    if (!offer) {
+      this.toast(ctx.ws, 'You can only offer spare items you have.');
+      this.sendSession(sess, this.tradeStateFor(tr, sess.token));
+      return;
+    }
+    const old = isA ? tr.offerA : tr.offerB;
+    if (JSON.stringify(old) === JSON.stringify(offer)) return;
+    const low = {};
+    if (tr.lock) {
+      for (const [id, n] of Object.entries(old)) {
+        const nowN = offer[id] || 0;
+        if (nowN < n) low[id] = n;
+      }
+    }
+    if (isA) {
+      tr.offerA = offer;
+      tr.lowForB = low;
+      tr.lowForA = {};
+    } else {
+      tr.offerB = offer;
+      tr.lowForA = low;
+      tr.lowForB = {};
+    }
+    tr.readyA = false;
+    tr.readyB = false;
+    tr.lock = false;
+    tr.lockUntil = 0;
+    this.sendTrade(tr);
+  }
+
+  tradeReady(ctx, msg) {
+    const sess = ctx.player;
+    const tr = this.findTradeOf(sess.token);
+    if (!tr) return;
+    const isA = tr.a.token === sess.token;
+    const on = msg.on === true;
+    if (tr.lock) {
+      if (isA) tr.readyA = on;
+      else tr.readyB = on;
+      if (tr.readyA && tr.readyB) {
+        this.executeTrade(tr);
+        return;
+      }
+      this.sendTrade(tr);
+      return;
+    }
+    if (isA) tr.readyA = on;
+    else tr.readyB = on;
+    if (tr.readyA && tr.readyB) {
+      tr.lock = true;
+      tr.lockUntil = nowMs() + TRADE_LOCK_MS;
+      tr.readyA = false;
+      tr.readyB = false;
+      tr.lowForA = {};
+      tr.lowForB = {};
+    }
+    this.sendTrade(tr);
+  }
+
+  executeTrade(tr) {
+    const sa = this.state.sessions[tr.a.token];
+    const sb = this.state.sessions[tr.b.token];
+    if (!sa || !sb || !this.tokensOnline.has(sa.token) || !this.tokensOnline.has(sb.token)) {
+      this.endTrade(tr, 'Trade canceled: a player left.', false);
+      return;
+    }
+    const oa = this.sanitizeOffer(sa, tr.offerA);
+    const ob = this.sanitizeOffer(sb, tr.offerB);
+    if (!oa || !ob) {
+      this.endTrade(tr, 'Trade canceled: items changed.', false);
+      return;
+    }
+    const itemsA = { ...cleanItems(sa.me.items) };
+    const itemsB = { ...cleanItems(sb.me.items) };
+    for (const [id, n] of Object.entries(oa)) {
+      itemsA[id] = (itemsA[id] || 0) - n;
+      if (itemsA[id] <= 0) delete itemsA[id];
+      itemsB[id] = (itemsB[id] || 0) + n;
+    }
+    for (const [id, n] of Object.entries(ob)) {
+      itemsB[id] = (itemsB[id] || 0) - n;
+      if (itemsB[id] <= 0) delete itemsB[id];
+      itemsA[id] = (itemsA[id] || 0) + n;
+    }
+    sa.me.items = itemsA;
+    sb.me.items = itemsB;
+    this.sendSession(sa, { t: 'me', me: { items: { ...itemsA } } });
+    this.sendSession(sb, { t: 'me', me: { items: { ...itemsB } } });
+    this.endTrade(tr, 'Trade done!', true);
+    this.scheduleSave();
+  }
+
+  endTrade(tr, m, ok) {
+    if (!this.trades.has(tr.id)) return;
+    this.trades.delete(tr.id);
+    for (const side of [tr.a, tr.b]) {
+      const sess = this.state.sessions[side.token];
+      if (sess) this.sendSession(sess, { t: 'tend', m, ok: !!ok });
+    }
+  }
+
+  tradeSay(ctx, msg) {
+    const sess = ctx.player;
+    const tr = this.findTradeOf(sess.token);
+    if (!tr) return;
+    const m = String(msg.m ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, MAX_CHAT);
+    if (!m) return;
+    const mineA = tr.a.token === sess.token;
+    const other = mineA ? tr.b : tr.a;
+    const otherSess = this.state.sessions[other.token];
+    if (otherSess) this.sendSession(otherSess, { t: 'tsaid', m, mine: false });
+    this.sendSession(sess, { t: 'tsaid', m, mine: true });
+  }
+
+  cancelTradeOf(sess, text) {
+    const tr = this.findTradeOf(sess.token);
+    if (tr) this.endTrade(tr, text || 'Trade canceled.', false);
+  }
+
+  // ---------------------------------------------------------------- chess
+
+  duelOfToken(token) {
+    for (const d of this.duels.values()) if (d.a.token === token || d.b.token === token) return d;
+    return null;
+  }
+
+  duelPayloadFor(d, token) {
+    const side = d.a.token === token ? d.a : d.b;
+    const opp = side === d.a ? d.b : d.a;
+    return {
+      t: 'duel',
+      d: {
+        id: d.id,
+        you: side.color,
+        me: { name: side.name, cc: side.cc || 'US' },
+        opp: { name: opp.name, cc: opp.cc || 'US' },
+        moves: d.moves.slice(),
+        clock: d.clock.slice(),
+        turnAt: d.turnAt,
+        start: d.start,
+        now: nowMs(),
+        friendly: true,
+        stake: [0, 0],
+      },
+    };
+  }
+
+  sendDuel(d, onlyToken = null) {
+    for (const side of [d.a, d.b]) {
+      if (onlyToken && side.token !== onlyToken) continue;
+      const sess = this.state.sessions[side.token];
+      if (sess && this.tokensOnline.has(sess.token)) this.sendSession(sess, this.duelPayloadFor(d, side.token));
+    }
+  }
+
+  requestChess(ctx, rawName) {
+    const sess = ctx.player;
+    const name = String(rawName || '').trim();
+    const fail = (m) => this.toast(ctx.ws, m);
+    if (!name) return fail('Choose a player to play chess with.');
+    if (((sess.me.items && sess.me.items.t_grandmaster) || 0) < 1) return fail("You need Grand Master's Piece to play");
+    const target = this.findSessionByName(name);
+    if (!target) return fail(`Player not found: ${name}.`);
+    if (target.token === sess.token) return fail('You cannot play chess with yourself.');
+    if (!this.tokensOnline.has(target.token)) return fail(`${target.name} is not online.`);
+    if (this.duelOfToken(sess.token)) return fail('You are already playing chess.');
+    if (this.duelOfToken(target.token)) return fail(`${target.name} is already playing chess.`);
+    this.duelReqs.set(target.token, { from: sess.token, name: sess.name, at: nowMs() });
+    this.sendSession(target, { t: 'dq', from: sess.name });
+    fail(`Chess request sent to ${target.name}.`);
+    return true;
+  }
+
+  answerChess(ctx, ok) {
+    const sess = ctx.player;
+    const req = this.duelReqs.get(sess.token);
+    if (!req) return this.toast(ctx.ws, 'There is no chess request to answer.');
+    this.duelReqs.delete(sess.token);
+    const from = this.state.sessions[req.from];
+    if (!ok) {
+      if (from && this.tokensOnline.has(from.token)) this.notifyPlayer(from, `${sess.name} declined the chess game.`);
+      return;
+    }
+    if (!from || !this.tokensOnline.has(from.token)) return this.toast(ctx.ws, `${req.name || 'That player'} is no longer online.`);
+    if (this.duelOfToken(from.token) || this.duelOfToken(sess.token)) return this.toast(ctx.ws, 'One of you is already playing chess.');
+    const now = nowMs();
+    const start = now + DUEL_START_MS;
+    const d = {
+      id: ++this.duelSeq,
+      moves: [],
+      game: initialGame(),
+      clock: [DUEL_CLOCK_MS, DUEL_CLOCK_MS],
+      turnAt: start,
+      start,
+      friendly: true,
+      a: { token: from.token, id: from.id, name: from.name, cc: from.cc || 'US', color: 'w' },
+      b: { token: sess.token, id: sess.id, name: sess.name, cc: sess.cc || 'US', color: 'b' },
+    };
+    this.duels.set(d.id, d);
+    this.sendDuel(d);
+  }
+
+  chessMove(ctx, msg) {
+    const sess = ctx.player;
+    const d = this.duels.get(Number(msg.id));
+    if (!d) return;
+    const side = d.a.token === sess.token ? d.a : d.b.token === sess.token ? d.b : null;
+    if (!side) return;
+    const now = nowMs();
+    if (d.moves.length !== Number(msg.n)) return;
+    if (d.game.turn !== side.color || now < d.start) return;
+    const idx = side.color === 'w' ? 0 : 1;
+    const base = Math.max(d.turnAt, d.start);
+    const elapsed = now > base ? now - base : 0;
+    const left = d.clock[idx] - elapsed;
+    if (left <= 0) {
+      d.clock[idx] = 0;
+      this.endDuel(d, side.color === 'w' ? 'b' : 'w', 'time');
+      return;
+    }
+    const res = applyMove(d.game, msg.m);
+    if (!res) {
+      this.toast(ctx.ws, 'That move is not allowed.');
+      return;
+    }
+    d.game = res.game;
+    d.moves.push(moveString(res.move));
+    d.clock[idx] = left;
+    d.turnAt = now;
+    const out = { t: 'dmove', id: d.id, m: d.moves[d.moves.length - 1], n: d.moves.length, clock: d.clock.slice(), at: now };
+    for (const s of [d.a, d.b]) {
+      const ss = this.state.sessions[s.token];
+      if (ss) this.sendSession(ss, out);
+    }
+    if (res.end) {
+      const win = res.end === 'mate' ? side.color : null;
+      this.endDuel(d, win, res.end);
+    }
+  }
+
+  chessResign(ctx, msg) {
+    const sess = ctx.player;
+    const d = this.duels.get(Number(msg.id));
+    if (!d) return;
+    const side = d.a.token === sess.token ? d.a : d.b.token === sess.token ? d.b : null;
+    if (!side) return;
+    this.endDuel(d, side.color === 'w' ? 'b' : 'w', 'resign');
+  }
+
+  endDuel(d, win, why) {
+    if (!this.duels.has(d.id)) return;
+    this.duels.delete(d.id);
+    const out = { t: 'dend', id: d.id, win, why, n: 0, clock: d.clock.slice() };
+    for (const s of [d.a, d.b]) {
+      const ss = this.state.sessions[s.token];
+      if (ss) this.sendSession(ss, out);
+    }
+  }
+
+  duelTick(now) {
+    for (const d of [...this.duels.values()]) {
+      if (now < d.start) continue;
+      const idx = d.game.turn === 'w' ? 0 : 1;
+      const base = Math.max(d.turnAt, d.start);
+      const elapsed = now > base ? now - base : 0;
+      if (d.clock[idx] - elapsed <= 0) {
+        d.clock[idx] = 0;
+        this.endDuel(d, d.game.turn === 'w' ? 'b' : 'w', 'time');
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- shop and supporter
+
+  shopInfo(sess) {
+    const acc = this.accountOf(sess);
+    let mine = [];
+    let supMine = [];
+    if (acc) {
+      mine = acc.concepts.map((c) => ({
+        id: c.id,
+        title: c.title,
+        kind: c.kind,
+        status: c.status,
+        paid: c.paid || 0,
+        acc: c.acc || 0,
+        done: c.done || 0,
+        ask: c.ask || '',
+        note: c.note || '',
+        about: c.about || '',
+        extra: Array.isArray(c.extra) ? c.extra.map((x) => ({ t: x.t, m: x.m })) : [],
+      }));
+      supMine = acc.supBuys.map((b) => ({ k: b.k, paid: b.paid || 0, back: !!b.back }));
+    }
+    return {
+      on: true,
+      guest: !acc,
+      dev: true,
+      test: true,
+      full: false,
+      price: CONCEPT_PRICE,
+      mine,
+      made: SHOP_MADE,
+      sup: { ...SHOP_PRICES },
+      supMine,
+    };
+  }
+
+  sendShop(sess) {
+    this.sendSession(sess, { t: 'shop', d: this.shopInfo(sess) });
+  }
+
+  supportersList() {
+    const out = [];
+    for (const acc of this.accountsList()) {
+      this.ensureAccount(acc);
+      if (acc.sup.tier > 0) out.push([acc.name, this.suOfAccount(acc), this.roleOfAccount(acc)]);
+    }
+    return out;
+  }
+
+  handleShop(ctx, msg) {
+    const sess = ctx.player;
+    const acc = this.accountOf(sess);
+    const a = String(msg.a || 'get');
+    const now = nowMs();
+    const say = (m) => this.toast(ctx.ws, m);
+    if (a === 'get') return this.sendShop(sess);
+    if (a === 'thanks') return this.send(ctx.ws, { t: 'thanks', l: this.supportersList() });
+    if (!acc) {
+      say('Make an account to buy. It is free and keeps everything you have.');
+      this.sendShop(sess);
+      return;
+    }
+    if (a === 'buy') {
+      const kind = String(msg.kind || '');
+      if (!PACK_CATS.includes(kind)) return say('Pick what kind of item it is first: Tool, Clothing or Pet.');
+      const name = validConceptName(msg.name);
+      if (!name) return say('The name: 2-24 letters and numbers.');
+      const about = String(msg.about ?? '').replace(/\s+/g, ' ').trim().slice(0, 400);
+      if (about.length < 15) return say('Tell us a bit more about how it looks.');
+      acc.pendingPay = { type: 'concept', kind, name, about, at: now };
+      this.send(ctx.ws, { t: 'pay', token: 'dev', test: true });
+      this.scheduleSave();
+      return;
+    }
+    if (a === 'sup') {
+      const k = String(msg.k || '');
+      const tier = acc.sup.tier || 0;
+      if (!['sup', 'super', 'up'].includes(k)) return;
+      if (k === 'sup' && tier >= 1) return say('You are already a Supporter.');
+      if (k === 'super' && tier >= 2) return say('You are already a Super Supporter.');
+      if (k === 'up' && tier !== 1) return say(tier === 2 ? 'You are already a Super Supporter.' : 'Get Supporter first.');
+      acc.pendingPay = { type: 'sup', k, at: now };
+      this.send(ctx.ws, { t: 'pay', token: 'dev', test: true });
+      this.scheduleSave();
+      return;
+    }
+    if (a === 'devpaid') {
+      const pending = acc.pendingPay;
+      if (!pending) return say('There is no payment to finish.');
+      acc.pendingPay = null;
+      if (pending.type === 'sup') {
+        const tier = pending.k === 'sup' ? 1 : 2;
+        acc.sup.tier = Math.max(acc.sup.tier || 0, tier);
+        acc.sup.at = now;
+        acc.supBuys.push({ k: pending.k, paid: now, back: false });
+        this.send(ctx.ws, { t: 'paid', title: tier === 2 ? 'Super Supporter' : 'Supporter', sup: tier });
+        this.sendSup(sess);
+        this.sendTag(sess);
+        this.announcePlayer(sess);
+        this.sendShop(sess);
+        this.scheduleSave();
+        return;
+      }
+      if (pending.type === 'concept') {
+        const title = `${acc.name}'s ${pending.name}`;
+        acc.concepts.push({
+          id: acc.nextConceptId++,
+          title,
+          name: pending.name,
+          kind: pending.kind,
+          about: pending.about,
+          status: 'paid',
+          paid: now,
+          acc: 0,
+          done: 0,
+          ask: '',
+          note: '',
+          extra: [],
+        });
+        this.send(ctx.ws, { t: 'paid', title, sup: 0 });
+        this.sendShop(sess);
+        this.scheduleSave();
+        return;
+      }
+      return;
+    }
+    if (a === 'add') {
+      const id = Number(msg.id);
+      const c = acc.concepts.find((x) => Number(x.id) === id);
+      if (!c) return say('That purchase was not found.');
+      if (c.status !== 'paid' && c.status !== 'working') return say('That purchase can not take more details.');
+      c.extra = Array.isArray(c.extra) ? c.extra : [];
+      if (c.extra.length >= 5) return say('You added all you can.');
+      const m = String(msg.m ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (m.length < 3) return say('Write what you want to add.');
+      c.extra.push({ t: now, m });
+      this.sendShop(sess);
+      this.scheduleSave();
+      return;
+    }
+    this.sendShop(sess);
+  }
+
+  supMessage(sess) {
+    const acc = this.accountOf(sess);
+    if (!acc) return { t: 'sup', tier: 0, at: 0, look: 0, pet: '' };
+    return { t: 'sup', tier: acc.sup.tier || 0, at: acc.sup.at || 0, look: acc.sup.look || 0, pet: acc.sup.pet || '' };
+  }
+
+  sendSup(sess) {
+    this.sendSession(sess, this.supMessage(sess));
+  }
+
+  handleSup(ctx, msg) {
+    const sess = ctx.player;
+    const acc = this.accountOf(sess);
+    if (!acc) return;
+    let changed = false;
+    const tier = acc.sup.tier || 0;
+    if (Object.prototype.hasOwnProperty.call(msg, 'look') && tier > 0) {
+      const look = cleanLook(msg.look);
+      if (look !== acc.sup.look) {
+        acc.sup.look = look;
+        changed = true;
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(msg, 'pet') && tier === 2) {
+      const pet = String(msg.pet ?? '').replace(/[^\p{L}\p{N} _\-]/gu, '').trim().slice(0, 16);
+      if (pet !== acc.sup.pet) {
+        acc.sup.pet = pet;
+        changed = true;
+      }
+    }
+    this.sendSup(sess);
+    if (changed) {
+      this.sendTag(sess);
+      this.announcePlayer(sess);
+      this.scheduleSave();
+    }
+  }
+
+  // ---------------------------------------------------------------- content creators
+
+  ccData(sess) {
+    const acc = this.accountOf(sess);
+    const now = nowMs();
+    const tier = Math.max(0, Math.min(15, maxPackTier(sess.me.life)));
+    if (!acc) return { tier, next: 0, creator: false, since: 0, claimed: false, guest: true, app: null };
+    const d = new Date(now);
+    const next = Math.max(0, Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - now);
+    return {
+      tier,
+      next: acc.creator ? next : 0,
+      creator: !!acc.creator,
+      since: acc.creatorSince || 0,
+      claimed: !!acc.creator && acc.ccClaim === dayKey(d),
+      guest: false,
+      app: acc.ccApp ? JSON.parse(JSON.stringify(acc.ccApp)) : null,
+    };
+  }
+
+  sendCc(sess) {
+    this.sendSession(sess, { t: 'cc', d: this.ccData(sess) });
+  }
+
+  handleCc(ctx, msg) {
+    const sess = ctx.player;
+    const acc = this.accountOf(sess);
+    const a = String(msg.a || 'get');
+    const now = nowMs();
+    const say = (m) => this.toast(ctx.ws, m);
+    if (a === 'get') return this.sendCc(sess);
+    if (!acc) {
+      say('Make an account to apply. It is free and keeps everything you have.');
+      this.sendCc(sess);
+      return;
+    }
+    if (a === 'apply') {
+      if (acc.creator) return this.sendCc(sess);
+      const links = (Array.isArray(msg.links) ? msg.links : []).map((x) => String(x || '').trim()).filter(Boolean).slice(0, 5);
+      const okLink = (u) => /^https?:\/\/[^\s/]+\.[^\s/]+(\/\S*)?$/i.test(u) && u.length <= 200;
+      if (!links.length || !links.every(okLink)) return say('Links start with https:// (copy them from your browser).');
+      const views = Math.max(0, Math.floor(Number(msg.views) || 0));
+      if (acc.ccApp && acc.ccApp.status === 'new') return say('Your application is waiting.');
+      if (acc.ccApp && acc.ccApp.status === 'no' && Number(acc.ccApp.again) > now) return say('You can apply again in 7 days.');
+      if (views < CC_MIN_VIEWS) {
+        acc.ccApp = { status: 'no', why: 'views', t: now, again: now + GUILD_CHANGE_MS, links, views };
+      } else {
+        acc.creator = true;
+        acc.creatorSince = now;
+        acc.ccApp = null;
+        say('You are a Dirtillion content creator now!');
+        this.sendTag(sess);
+        this.announcePlayer(sess);
+      }
+      this.sendCc(sess);
+      this.scheduleSave();
+      return;
+    }
+    if (a === 'claim') {
+      if (!acc.creator) return say('Only content creators can claim packs.');
+      const today = dayKey(new Date(now));
+      if (acc.ccClaim === today) return say("You took today's packs. New packs come tomorrow.");
+      acc.ccClaim = today;
+      const tier = Math.max(0, Math.min(15, maxPackTier(sess.me.life)));
+      const made = [];
+      for (const cat of PACK_CATS) {
+        const info = rollPackItem(cat, tier, this.rng, 0);
+        if (!info) continue;
+        sess.me.items[info.id] = Math.floor(Number(sess.me.items[info.id]) || 0) + 1;
+        made.push(ITEM_NAMES[info.id] || info.id);
+      }
+      this.sendSession(sess, { t: 'me', me: { items: { ...sess.me.items } } });
+      say(`Your daily packs: ${made.join(', ')}.`);
+      this.sendCc(sess);
+      this.scheduleSave();
+      return;
+    }
+    say('That creator action is not known.');
+  }
+
+  // ---------------------------------------------------------------- events
+
+  onlineSessions() {
+    const out = [];
+    const seen = new Set();
+    for (const sess of Object.values(this.state.sessions)) {
+      if (!sess || seen.has(sess.token) || !this.tokensOnline.has(sess.token)) continue;
+      seen.add(sess.token);
+      out.push(sess);
+    }
+    return out;
+  }
+
+  eventWire() {
+    const e = this.event;
+    if (!e) return { t: 'ev', e: null };
+    return { t: 'ev', e: { id: e.id, k: e.k, hp: e.hp, max: e.max, n: e.n, end: e.end, name: e.name } };
+  }
+
+  broadcastEvent(withGd = false) {
+    this.broadcast(this.eventWire());
+    if (withGd && this.event && this.event.k === 'gold') this.broadcast({ t: 'gd', x: this.event.x, y: this.event.y });
+  }
+
+  tileSolid(x, y) {
+    if (!Number.isInteger(x) || !Number.isInteger(y)) return false;
+    if (x < 0 || y < 0 || x >= TILE_X || y >= TILE_Y) return false;
+    const col = Math.floor(x / 32);
+    const row = Math.floor(y / 32);
+    const buf = this.getChunkBuffer(chunkKey(col, row));
+    const r = (y - row * 32) * 32 + (x - col * 32);
+    return !!(buf[r >> 3] & (1 << (r & 7)));
+  }
+
+  pickEventTile(sess) {
+    const bx = Math.floor((Number(sess.x) || 0) / SUB);
+    const by = Math.floor((Number(sess.y) || 0) / SUB);
+    const okSpot = (x, y) => x >= 1 && y >= SURFACE + 2 && x < TILE_X - 1 && y < TILE_Y - 1 && this.tileSolid(x, y);
+    // Look around the player first, then scan down row by row until dirt is found.
+    for (let radius = 3; radius <= 80; radius++) {
+      for (let dy = -6; dy <= 12; dy++) {
+        for (const dx of [radius, -radius]) {
+          if (okSpot(bx + dx, by + dy)) return { x: bx + dx, y: by + dy };
+        }
+      }
+    }
+    for (let dy = 1; dy < 400; dy++) {
+      for (let dx = 0; dx <= 60; dx++) {
+        for (const sx of dx === 0 ? [0] : [dx, -dx]) {
+          if (okSpot(bx + sx, by + dy)) return { x: bx + sx, y: by + dy };
+        }
+      }
+    }
+    return null;
+  }
+
+  startGoldEvent(sess, hits = 180, minutes = 2.5) {
+    if (!sess || this.event) return false;
+    const spot = this.pickEventTile(sess);
+    if (!spot) return false;
+    const now = nowMs();
+    const max = Math.max(1, Math.floor(hits));
+    this.event = {
+      k: 'gold', id: sess.id, name: sess.name, hp: max, max, n: 0,
+      end: now + Math.round(minutes * 60000), x: spot.x, y: spot.y,
+      hitters: new Map(), seq: ++this.eventSeq,
+    };
+    this.broadcastEvent(true);
+    return true;
+  }
+
+  startBossEvent(sess, hits = 300, minutes = 3) {
+    if (!sess || this.event) return false;
+    const now = nowMs();
+    const max = Math.max(1, Math.floor(hits));
+    this.event = {
+      k: 'boss', id: sess.id, bossToken: sess.token, name: 'Dr. Destructor', hp: max, max, n: 0,
+      end: now + Math.round(minutes * 60000), hitters: new Map(), seq: ++this.eventSeq,
+    };
+    this.broadcastEvent(false);
+    this.announcePlayer(sess);
+    return true;
+  }
+
+  stopEvent(win) {
+    const e = this.event;
+    if (!e) return;
+    let x = 0;
+    let y = 0;
+    if (e.k === 'gold') {
+      x = e.x;
+      y = e.y;
+    } else {
+      const b = this.state.sessions[e.bossToken];
+      if (b) {
+        x = Math.floor(b.x / SUB);
+        y = Math.floor(b.y / SUB);
+      }
+    }
+    this.event = null;
+    this.eventNextAt = nowMs() + EVENT_GAP_MS;
+    this.broadcast({ t: 'evend', k: e.k, x, y, win: !!win });
+    this.broadcast({ t: 'ev', e: null });
+    if (e.k === 'boss') {
+      const b = this.state.sessions[e.bossToken];
+      if (b) this.announcePlayer(b);
+    }
+    if (win) this.giveEventRewards(e);
+    if (win && e.k === 'gold') {
+      const broken = this.carveCells([e.x, e.y]);
+      if (broken.length) this.broadcast({ t: 'op', o: [{ c: broken }] });
+    }
+  }
+
+  giveEventRewards(e) {
+    const tier = e.k === 'gold' ? 9 : 11;
+    for (const row of e.hitters.values()) {
+      const sess = this.state.sessions[row.token];
+      if (!sess || !sess.me) continue;
+      const maxN = e.k === 'gold' ? 3 : 4;
+      const n = Math.max(1, Math.min(maxN, Math.ceil(row.hits / (e.k === 'gold' ? 12 : 35))));
+      const items = [];
+      for (let i = 0; i < n; i++) {
+        const cat = PACK_CATS[(i + row.id + e.seq) % PACK_CATS.length];
+        const info = rollPackItem(cat, tier, this.rng, 0);
+        if (!info) continue;
+        const owned = Math.floor(Number(sess.me.items[info.id]) || 0);
+        sess.me.items[info.id] = owned + 1;
+        items.push({ id: info.id, c: info.cat, k: tier, isNew: owned === 0, n: owned + 1 });
+      }
+      if (!items.length) continue;
+      this.sendSession(sess, { t: 'me', me: { items: { ...sess.me.items } } });
+      this.sendSession(sess, { t: 'reward', k: e.k, items, keep: 0 });
+    }
+    this.scheduleSave();
+  }
+
+  // Does this hit land on the running event? Returns true when it was used.
+  hitEvent(sess, plan, px, py, dist) {
+    const e = this.event;
+    if (!e) return false;
+    if (e.k === 'gold') {
+      const tiles = plan.tiles || [];
+      for (let i = 0; i + 1 < tiles.length; i += 2) {
+        if (tiles[i] === e.x && tiles[i + 1] === e.y) {
+          this.eventHit(sess, e.x, e.y);
+          return true;
+        }
+      }
+      return false;
+    }
+    if (e.k === 'boss') {
+      if (e.bossToken === sess.token) return true;
+      const b = this.state.sessions[e.bossToken];
+      if (!b) return false;
+      const bx = Math.floor(b.x / SUB);
+      const by = Math.floor(b.y / SUB);
+      const near = Math.abs(plan.x - bx) <= 1 && Math.abs(plan.y - by) <= 1;
+      const reach = Math.hypot(px - b.x / SUB, py - b.y / SUB) <= plan.reach + plan.seek + 6;
+      if (near && reach) {
+        this.eventHit(sess, bx, by);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  eventHit(sess, x, y) {
+    const e = this.event;
+    if (!e) return;
+    let row = e.hitters.get(sess.token);
+    if (!row) {
+      row = { hits: 0, token: sess.token, id: sess.id };
+      e.hitters.set(sess.token, row);
+      e.n = e.hitters.size;
+    }
+    row.hits += 1;
+    e.hp = Math.max(0, e.hp - 1);
+    this.broadcast({ t: 'evh', n: row.hits, x, y });
+    this.broadcast(this.eventWire());
+    if (e.hp <= 0) this.stopEvent(true);
+  }
+
+  eventGo(ctx) {
+    const sess = ctx.player;
+    const e = this.event;
+    if (!e) return this.toast(ctx.ws, 'There is no event right now.');
+    if (e.k === 'boss') {
+      if (e.id === sess.id) return;
+      const b = this.state.sessions[e.bossToken];
+      if (!b || !this.tokensOnline.has(b.token)) return this.toast(ctx.ws, 'The event is over.');
+      const side = sess.x <= b.x ? -1 : 1;
+      this.teleportPlayer(sess, b.x + side * 3 * SUB, b.y);
+    } else {
+      this.teleportPlayer(sess, Math.round((e.x + 0.5) * SUB), Math.round((e.y - 0.44) * SUB));
+    }
+    this.notifyPlayer(sess, 'Teleported to the event.');
+  }
+
+  eventTick(now) {
+    if (this.event) {
+      if (this.event.k === 'boss') {
+        const b = this.state.sessions[this.event.bossToken];
+        if (!b || !this.tokensOnline.has(b.token)) {
+          this.stopEvent(false);
+          return;
+        }
+      }
+      if (now >= this.event.end) this.stopEvent(false);
+      return;
+    }
+    const online = this.onlineSessions();
+    if (!online.length) {
+      this.eventNextAt = 0;
+      return;
+    }
+    if (!this.eventNextAt) {
+      this.eventNextAt = now + EVENT_FIRST_DELAY_MS;
+      return;
+    }
+    if (now < this.eventNextAt) return;
+    this.eventCount += 1;
+    const pick = online[crypto.randomInt(online.length)];
+    if (this.eventCount % 2 === 0 && online.length >= 2) {
+      this.startBossEvent(pick, 300, Math.round(BOSS_EVENT_MS / 60000));
+    } else if (!this.startGoldEvent(pick, 180, Math.round(GOLD_EVENT_MS / 60000))) {
+      this.eventNextAt = now + 10000;
+    }
+  }
+
+  // Clean up a session that went offline: trades, chess, events, friends.
+  sessionGone(sess) {
+    const tr = this.findTradeOf(sess.token);
+    if (tr) this.endTrade(tr, `${sess.name} left the trade.`, false);
+    this.tradeReqs.delete(sess.token);
+    for (const [token, req] of [...this.tradeReqs]) {
+      if (req.from !== sess.token) continue;
+      this.tradeReqs.delete(token);
+      const t = this.state.sessions[token];
+      if (t && this.tokensOnline.has(t.token)) this.notifyPlayer(t, `${sess.name} is no longer online.`);
+    }
+    this.duelReqs.delete(sess.token);
+    for (const [token, req] of [...this.duelReqs]) {
+      if (req.from === sess.token) this.duelReqs.delete(token);
+    }
+    const d = this.duelOfToken(sess.token);
+    if (d) this.endDuel(d, (d.a.token === sess.token ? d.b : d.a).color, 'resign');
+    if (this.event && this.event.k === 'boss' && this.event.bossToken === sess.token) this.stopEvent(false);
+    this.notifyFriendsOf(sess);
+  }
+
+  slowTick() {
+    if (this.closed) return;
+    const now = nowMs();
+    for (const [token, req] of [...this.tradeReqs]) {
+      if (now - req.at <= TRADE_REQUEST_MS) continue;
+      this.tradeReqs.delete(token);
+      const from = this.state.sessions[req.from];
+      if (from && this.tokensOnline.has(from.token)) this.notifyPlayer(from, 'Your trade request ran out.');
+    }
+    for (const [token, req] of [...this.duelReqs]) {
+      if (now - req.at <= DUEL_REQUEST_MS) continue;
+      this.duelReqs.delete(token);
+      const from = this.state.sessions[req.from];
+      if (from && this.tokensOnline.has(from.token)) this.notifyPlayer(from, 'Your chess request ran out.');
+    }
+    this.duelTick(now);
+    this.eventTick(now);
   }
 
   // Slash commands. The client sends them as chat text; /help and /ping are
@@ -2561,8 +4402,62 @@ export class MockBackend {
       this.requestTeleport(sess, rest.trim(), true, { viaCommand: true });
       return;
     }
+    if (cmd === 'msg' || cmd === 'm' || cmd === 'w' || cmd === 'tell' || cmd === 'whisper' || cmd === 'pm') {
+      const m = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest.trim());
+      if (!m) return say('Use: /msg <player> <text>.');
+      const target = this.findSessionByName(m[1]);
+      if (!target) return say(`Player not found: ${m[1]}.`);
+      if (target.token === sess.token) return say('That is you.');
+      if (!this.tokensOnline.has(target.token)) return say(`${target.name} is not online.`);
+      this.sendPrivate(sess, target, m[2] || '');
+      return;
+    }
+    if (cmd === 'r' || cmd === 'reply') {
+      const target = sess.pmTo ? this.findSessionByName(sess.pmTo) : null;
+      if (!target) return say('No one has messaged you yet.');
+      if (!this.tokensOnline.has(target.token)) return say(`${target.name} is not online.`);
+      this.sendPrivate(sess, target, rest);
+      return;
+    }
+    if (cmd === 'trade') {
+      const arg = rest.trim();
+      if (/^off$/i.test(arg)) return this.setTradePref(ctx, sess, true);
+      if (/^on$/i.test(arg)) return this.setTradePref(ctx, sess, false);
+      this.requestTrade(ctx, arg);
+      return;
+    }
+    if (cmd === 'friend' || cmd === 'friends') {
+      const arg = rest.trim();
+      if (cmd === 'friend' && arg && !/^list$/i.test(arg)) {
+        if (/^(accept|add)$/i.test(arg)) return say('Use /friend <player> to add someone.');
+        this.handleFriend(ctx, { a: 'add', name: arg });
+        return;
+      }
+      this.sendFriends(sess);
+      say('Open your profile, Friends tab, to see and accept friend requests.');
+      return;
+    }
+    if (cmd === 'report') {
+      const m = /^(\S+)(?:\s+([\s\S]+))?$/.exec(rest.trim());
+      if (!m) return say('Use: /report <player> <what they did>.');
+      this.handleReport(ctx, { name: m[1], why: m[2] || '' });
+      return;
+    }
+    if (cmd === 'rules') {
+      say('Rules: 1. Be kind; no slurs, spam or scams. 2. No cheating or bug abuse. 3. No advertising. 4. Do not share accounts. 5. Report bad players with /report <player> <reason>.');
+      return;
+    }
+    if (cmd === 'guild') {
+      this.sendGuildState(sess);
+      say('Open your profile, Guild tab, to see guilds.');
+      return;
+    }
+    if (cmd === 'help') {
+      say('Commands: /tpa <player>, /tpahere <player>, /tpaccept, /tpdeny, /tp off|on, /trade <player>, /trade off|on, /friend <player>, /friends, /msg <player> <text>, /r <text>, /report <player> <reason>, /rules, /guild.');
+      return;
+    }
     if (!admin) {
-      say('Offline copy: that command is not available. /help and /ping work.');
+      say('That command is not available. /help lists the commands.');
       return;
     }
     if (cmd === 'admin' || cmd === 'panel') {
@@ -2571,7 +4466,7 @@ export class MockBackend {
       return;
     }
     if (cmd === 'modhelp') {
-      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player>, /goto <x> <y>, /who <player>.');
+      say('Admin commands: /admin, /panel, /give <item> [n], /giveall [n], /dirt [n], /announce <text>, /tphere <player>, /tp <player>, /goto <x> <y>, /who <player>, /golden [hits], /destructo [hits] [minutes].');
       return;
     }
     if (cmd === 'give') {
@@ -2660,6 +4555,33 @@ export class MockBackend {
       this.scheduleSave();
       return;
     }
+    if (cmd === 'golden' || cmd === 'gold') {
+      if (this.event) return say('An event is already running.');
+      const hits = parts[0] ? Math.floor(Number(parts[0])) : 180;
+      if (!(hits >= 1) || hits > 100000) return say('Use: /golden [hits].');
+      const mins = parts[1] ? Number(parts[1]) : Math.max(1, Math.ceil(hits / 30));
+      if (!(mins >= 1) || mins > 60) return say('Use: /golden [hits] [minutes].');
+      if (this.startGoldEvent(sess, hits, mins)) say(`Golden Dirt spawned with ${fmtNum(Math.floor(hits))} hits.`);
+      else if (!this.event) say('There is no solid dirt near you for the Golden Dirt.');
+      return;
+    }
+    if (cmd === 'destructo' || cmd === 'boss' || cmd === 'destructor') {
+      if (this.event) {
+        if (this.event.k === 'boss' && this.event.bossToken === sess.token) {
+          this.stopEvent(false);
+          say('Dr. Destructor is gone.');
+        } else {
+          say('Another event is already running.');
+        }
+        return;
+      }
+      const hits = parts[0] ? Math.floor(Number(parts[0])) : 300;
+      const mins = parts[1] ? Number(parts[1]) : 3;
+      if (!(hits >= 1) || hits > 100000) return say('Use: /destructo [hits] [minutes].');
+      if (!(mins >= 1) || mins > 60) return say('Use: /destructo [hits] [minutes].');
+      if (this.startBossEvent(sess, hits, mins)) say('You are Dr. Destructor! Other players can hit you with boxes.');
+      return;
+    }
     if (cmd === 'tp' || cmd === 'tpa') {
       // Admin /tp <player> goes straight there.
       const target = this.adminTarget(rest);
@@ -2672,7 +4594,7 @@ export class MockBackend {
       this.scheduleSave();
       return;
     }
-    say(`The offline copy does not have /${cmd}. Open /admin for the admin panel.`);
+    say(`That command is not known: /${cmd}. Use /help.`);
   }
 
   botSay([botIdx, m]) {
@@ -2710,20 +4632,6 @@ export class MockBackend {
     const from = clampInt(msg.from, 0, 10000, 0);
     const n = clampInt(msg.n, 1, 100, 10);
 
-    if (k === 'g') {
-      const res = this.guildBoard();
-      this.send(ctx.ws, {
-        t: 'board',
-        k,
-        from,
-        rows: res.rows.slice(from, from + n),
-        x: res.x.slice(from, from + n),
-        total: res.total,
-        rank: res.rank,
-        mine: res.mine,
-      });
-      return;
-    }
     if (k === 'c') {
       const res = this.countryBoard(sess);
       this.send(ctx.ws, {
@@ -2735,6 +4643,20 @@ export class MockBackend {
         rank: res.rank,
         mine: res.mine,
         cc: res.cc,
+      });
+      return;
+    }
+    if (k === 'g') {
+      const res = this.guildBoard(sess);
+      this.send(ctx.ws, {
+        t: 'board',
+        k,
+        from,
+        rows: res.rows.slice(from, from + n),
+        x: res.x.slice(from, from + n),
+        total: res.total,
+        rank: res.rank,
+        mine: res.mine,
       });
       return;
     }
@@ -2771,7 +4693,7 @@ export class MockBackend {
       kinds: 0,
       all: 229,
       friend: 'no',
-      guild: [-1, '', ''],
+      guild: null,
     };
 
     const self = want === String(sess.name).toLowerCase();
@@ -2850,6 +4772,25 @@ export class MockBackend {
 
     const rankB = bSorted.findIndex((x) => x.id === found.id || x.name === found.name) + 1;
     const rankP = pSorted.findIndex((x) => x.id === found.id || x.name === found.name) + 1;
+    let friend = 'no';
+    let guild = null;
+    let gl = false;
+    let su = 0;
+    let supT = 0;
+    let cr = 0;
+    const targetAcc = bot ? null : this.findAccountByName(found.name);
+    if (targetAcc) {
+      this.ensureAccount(targetAcc);
+      friend = this.friendStatus(sess, targetAcc);
+      const og = this.guildOfAccount(targetAcc);
+      if (og) {
+        guild = [og.id, og.name, og.logo || ''];
+        gl = String(og.leaderId) === String(targetAcc.id);
+      }
+      su = this.suOfAccount(targetAcc);
+      supT = targetAcc.sup.at || 0;
+      cr = this.creatorOfAccount(targetAcc) ? 1 : 0;
+    }
     this.send(ctx.ws, {
       t: 'pinfo',
       p: {
@@ -2865,6 +4806,12 @@ export class MockBackend {
         rankP,
         created: found.created,
         seen: found.seen,
+        friend,
+        guild,
+        gl,
+        su,
+        supT,
+        cr,
       },
     });
   }

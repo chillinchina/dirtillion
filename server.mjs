@@ -260,6 +260,7 @@ async function handleAdminApi(req, res, pathname, url) {
       ok: true,
       admin: { name: acc.name, email: acc.email },
       stats: backend.adminStats(),
+      reports: backend.adminReports(),
       players: backend.adminPlayers(q),
       catalog: backend.adminCatalog(),
     });
@@ -281,6 +282,64 @@ async function handleAdminApi(req, res, pathname, url) {
 }
 
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 16 * 1024 * 1024 });
+const voiceWss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
+// Voice chat relay: players who are in accounts-only voice chat. Each socket
+// is { id, name }; the server only passes hello/join/leave/sig between them.
+const voiceSockets = new Map(); // ws -> { id, name }
+
+function voiceSend(ws, obj) {
+  if (ws.readyState === 1) {
+    try {
+      ws.send(JSON.stringify(obj));
+    } catch {}
+  }
+}
+
+function voiceBroadcast(obj, except = null) {
+  for (const ws of voiceSockets.keys()) if (ws !== except) voiceSend(ws, obj);
+}
+
+function voiceJoin(ws, peer) {
+  const peers = [];
+  const seen = new Set([Number(peer.id)]);
+  for (const other of voiceSockets.values()) {
+    if (seen.has(Number(other.id))) continue;
+    seen.add(Number(other.id));
+    peers.push([other.id, other.name]);
+  }
+  voiceSockets.set(ws, { id: peer.id, name: peer.name });
+  voiceSend(ws, { t: 'hello', id: peer.id, peers });
+  voiceBroadcast({ t: 'join', id: peer.id, name: peer.name }, ws);
+  ws.on('message', (data) => {
+    let msg;
+    try {
+      msg = JSON.parse(String(data));
+    } catch {
+      return;
+    }
+    if (!msg || msg.t !== 'sig') return;
+    const me = voiceSockets.get(ws);
+    if (!me) return;
+    const to = Number(msg.to);
+    if (!Number.isFinite(to) || !msg.data || typeof msg.data !== 'object') return;
+    let size = 0;
+    try {
+      size = JSON.stringify(msg.data).length;
+    } catch {
+      return;
+    }
+    if (size > 30000) return;
+    for (const [other, info] of voiceSockets) {
+      if (other !== ws && Number(info.id) === to) voiceSend(other, { t: 'sig', from: me.id, data: msg.data });
+    }
+  });
+  ws.on('close', () => {
+    voiceSockets.delete(ws);
+    for (const info of voiceSockets.values()) if (Number(info.id) === Number(peer.id)) return;
+    voiceBroadcast({ t: 'leave', id: peer.id });
+  });
+  ws.on('error', () => {});
+}
 
 const server = http.createServer((req, res) => {
   let pathname;
@@ -323,15 +382,45 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Local voice chat module in place of the live site's outside voice service.
+  if (pathname === '/voice.js') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
+    const voiceFile = path.join(ROOT, 'voice-local.mjs');
+    fs.stat(voiceFile, (err, stat) => {
+      if (err || !stat.isFile()) return send(res, 404, 'Not found');
+      res.writeHead(200, {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Content-Length': stat.size,
+        'Cache-Control': 'no-cache',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'strict-origin-when-cross-origin',
+      });
+      if (req.method === 'HEAD') return res.end();
+      fs.createReadStream(voiceFile).pipe(res);
+    });
+    return;
+  }
+
   serveStatic(req, res, pathname);
 });
 
 server.on('upgrade', (req, socket, head) => {
-  let pathname;
+  let url;
   try {
-    pathname = new URL(req.url, 'http://localhost').pathname;
+    url = new URL(req.url, 'http://localhost');
   } catch {
     socket.destroy();
+    return;
+  }
+  const pathname = url.pathname;
+  if (pathname === '/voice-ws') {
+    const peer = backend.voicePeer(url.searchParams.get('token') || '');
+    if (!peer) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    voiceWss.handleUpgrade(req, socket, head, (client) => voiceJoin(client, peer));
     return;
   }
   if (!/^\/ws(\/\d+)?$/.test(pathname)) {
@@ -345,6 +434,13 @@ server.on('upgrade', (req, socket, head) => {
 function shutdown() {
   backend.shutdown();
   wss.close();
+  for (const ws of voiceSockets.keys()) {
+    try {
+      ws.terminate();
+    } catch {}
+  }
+  voiceSockets.clear();
+  voiceWss.close();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1500).unref();
 }
