@@ -4248,6 +4248,7 @@ export class MockBackend {
       for (let i = 0; i + 1 < tiles.length; i += 2) {
         if (tiles[i] === e.x && tiles[i + 1] === e.y) {
           this.eventHit(sess, e.x, e.y);
+          this.sendSession(sess, this.fixChunksMessage(e.x, e.y, tiles));
           return true;
         }
       }
@@ -4263,6 +4264,7 @@ export class MockBackend {
       const reach = Math.hypot(px - b.x / SUB, py - b.y / SUB) <= plan.reach + plan.seek + 6;
       if (near && reach) {
         this.eventHit(sess, bx, by);
+        this.sendSession(sess, this.fixChunksMessage(plan.x, plan.y, plan.tiles));
         return true;
       }
       return false;
@@ -4284,6 +4286,24 @@ export class MockBackend {
     this.broadcast({ t: 'evh', n: row.hits, x, y });
     this.broadcast(this.eventWire());
     if (e.hp <= 0) this.stopEvent(true);
+  }
+
+  // Event hits do not carve the world, so put the server's copy of every
+  // chunk touched by the hit back on the hitter's client. Without this the
+  // client's local prediction breaks the event tile and stops sending hits,
+  // and wide tools leave ghost holes in neighboring chunks. Build the reset
+  // after eventHit/stopEvent so a winning gold hit keeps the golden tile carved.
+  fixChunksMessage(x, y, tiles = []) {
+    const keys = new Set();
+    const add = (tx, ty) => {
+      if (tx < 0 || ty < 0 || tx >= TILE_X || ty >= TILE_Y) return;
+      keys.add(chunkKey(Math.floor(tx / 32), Math.floor(ty / 32)));
+    };
+    add(x, y);
+    for (let i = 0; i + 1 < tiles.length; i += 2) add(tiles[i], tiles[i + 1]);
+    const k = [];
+    for (const key of keys) k.push(key, this.getChunkBuffer(key).toString('base64'));
+    return { t: 'fix', k };
   }
 
   eventGo(ctx) {
