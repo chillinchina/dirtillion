@@ -397,6 +397,8 @@ export class MockBackend {
     this.duelSeq = 0;
     this.duelReqs = new Map(); // target token -> chess challenge
     this.event = null; // current Golden Dirt or Dr. Destructor event
+    this.botBoss = null; // in-memory Dr. Destructor bot for solo automatic events
+    this.botBossSeq = 0;
     this.eventSeq = 0;
     this.eventCount = 0;
     this.eventNextAt = 0;
@@ -2333,6 +2335,7 @@ export class MockBackend {
     if (this.event) {
       this.send(ws, this.eventWire());
       if (this.event.k === 'gold') this.send(ws, { t: 'gd', x: this.event.x, y: this.event.y });
+      else if (this.event.k === 'boss' && this.event.bot) for (const m of this.botBossWire() || []) this.send(ws, m);
     }
     this.send(ws, { t: 'prefs', tpoff: sess.tpoff === true, tradeoff: sess.tradeoff === true });
     this.send(ws, { t: 'lays', l: sess.lays, n: LAYOUT_COUNT });
@@ -4186,28 +4189,92 @@ export class MockBackend {
     return true;
   }
 
+  // A local bot can be Dr. Destructor when only one player is online, so an
+  // automatic boss event still starts and that player can hit it.
+  openStandSpot(tx0, ty0) {
+    const air = (x, y) => x >= 1 && y >= 1 && x < TILE_X - 1 && y < TILE_Y - 1 && !this.tileSolid(x, y);
+    for (const dx of [2, -2, 3, -3, 1, -1, 4, -4, 5, -5, 6, -6]) {
+      const tx = tx0 + dx;
+      for (const dy of [0, 1, -1, 2]) {
+        const ty = ty0 + dy;
+        if (!air(tx, ty) || !air(tx, ty - 1) || !this.tileSolid(tx, ty + 1)) continue;
+        return { x: Math.round((tx + 0.5) * SUB), y: Math.round((ty + 0.56) * SUB) };
+      }
+    }
+    return null;
+  }
+
+  startBotBossEvent(sess, hits = 300, minutes = 3) {
+    if (!sess || this.event) return false;
+    const spot = this.openStandSpot(Math.floor((Number(sess.x) || 0) / SUB), Math.floor((Number(sess.y) || 0) / SUB));
+    if (!spot) return false;
+    const now = nowMs();
+    const max = Math.max(1, Math.floor(hits));
+    const id = 900000 + (++this.botBossSeq);
+    const token = `bot-boss:${id}`;
+    this.botBoss = {
+      token, id, name: 'Dr. Destructor', cc: '', virtual: true, guest: true,
+      x: spot.x, y: spot.y,
+      me: {
+        tool: null,
+        worn: {
+          head: 'c_dd_helm', face: 'c_dd_goggles', body: 'c_dd_coat',
+          hands: 'c_dd_gauntlets', feet: 'c_dd_boots', back: 'c_dd_rockets',
+        },
+      },
+    };
+    this.event = {
+      k: 'boss', id, bossToken: token, bot: true, name: 'Dr. Destructor', hp: max, max, n: 0,
+      end: now + Math.round(minutes * 60000), hitters: new Map(), seq: ++this.eventSeq,
+    };
+    this.broadcastEvent(false);
+    for (const m of this.botBossWire() || []) this.broadcast(m);
+    return true;
+  }
+
+  bossSession(e) {
+    if (!e || e.k !== 'boss') return null;
+    return this.state.sessions[e.bossToken] || (this.botBoss && this.botBoss.token === e.bossToken ? this.botBoss : null);
+  }
+
+  bossAlive(e) {
+    const b = this.bossSession(e);
+    return !!b && (b.virtual === true || this.tokensOnline.has(b.token));
+  }
+
+  // Tell clients about the solo boss bot (player info then position).
+  botBossWire() {
+    const e = this.event;
+    const b = e && e.k === 'boss' && e.bot ? this.bossSession(e) : null;
+    if (!b) return null;
+    return [{ t: 'pj', p: [this.playerInfo(b)] }, { t: 'ps', a: this.playerPosWire(b) }];
+  }
+
   stopEvent(win) {
     const e = this.event;
     if (!e) return;
     let x = 0;
     let y = 0;
+    const boss = e.k === 'boss' ? this.bossSession(e) : null;
     if (e.k === 'gold') {
       x = e.x;
       y = e.y;
-    } else {
-      const b = this.state.sessions[e.bossToken];
-      if (b) {
-        x = Math.floor(b.x / SUB);
-        y = Math.floor(b.y / SUB);
-      }
+    } else if (boss) {
+      x = Math.floor(boss.x / SUB);
+      y = Math.floor(boss.y / SUB);
     }
     this.event = null;
     this.eventNextAt = nowMs() + EVENT_GAP_MS;
     this.broadcast({ t: 'evend', k: e.k, x, y, win: !!win });
     this.broadcast({ t: 'ev', e: null });
-    if (e.k === 'boss') {
-      const b = this.state.sessions[e.bossToken];
-      if (b) this.announcePlayer(b);
+    if (e.k === 'boss' && boss) {
+      if (e.bot) {
+        this.broadcast({ t: 'pl', i: [boss.id] });
+        if (this.botBoss && this.botBoss.token === e.bossToken) this.botBoss = null;
+        this.pose.delete(e.bossToken);
+      } else {
+        this.announcePlayer(boss);
+      }
     }
     if (win) this.giveEventRewards(e);
     if (win && e.k === 'gold') {
@@ -4256,7 +4323,7 @@ export class MockBackend {
     }
     if (e.k === 'boss') {
       if (e.bossToken === sess.token) return true;
-      const b = this.state.sessions[e.bossToken];
+      const b = this.bossSession(e);
       if (!b) return false;
       const bx = Math.floor(b.x / SUB);
       const by = Math.floor(b.y / SUB);
@@ -4312,10 +4379,16 @@ export class MockBackend {
     if (!e) return this.toast(ctx.ws, 'There is no event right now.');
     if (e.k === 'boss') {
       if (e.id === sess.id) return;
-      const b = this.state.sessions[e.bossToken];
-      if (!b || !this.tokensOnline.has(b.token)) return this.toast(ctx.ws, 'The event is over.');
-      const side = sess.x <= b.x ? -1 : 1;
-      this.teleportPlayer(sess, b.x + side * 3 * SUB, b.y);
+      const b = this.bossSession(e);
+      if (!b || !this.bossAlive(e)) return this.toast(ctx.ws, 'The event is over.');
+      if (e.bot) {
+        const spot = this.openStandSpot(Math.floor(b.x / SUB), Math.floor(b.y / SUB));
+        if (!spot) return this.toast(ctx.ws, 'No free spot near Dr. Destructor.');
+        this.teleportPlayer(sess, spot.x, spot.y);
+      } else {
+        const side = sess.x <= b.x ? -1 : 1;
+        this.teleportPlayer(sess, b.x + side * 3 * SUB, b.y);
+      }
     } else {
       this.teleportPlayer(sess, Math.round((e.x + 0.5) * SUB), Math.round((e.y - 0.44) * SUB));
     }
@@ -4324,12 +4397,9 @@ export class MockBackend {
 
   eventTick(now) {
     if (this.event) {
-      if (this.event.k === 'boss') {
-        const b = this.state.sessions[this.event.bossToken];
-        if (!b || !this.tokensOnline.has(b.token)) {
-          this.stopEvent(false);
-          return;
-        }
+      if (this.event.k === 'boss' && !this.bossAlive(this.event)) {
+        this.stopEvent(false);
+        return;
       }
       if (now >= this.event.end) this.stopEvent(false);
       return;
@@ -4344,13 +4414,25 @@ export class MockBackend {
       return;
     }
     if (now < this.eventNextAt) return;
-    this.eventCount += 1;
+    const nextCount = this.eventCount + 1;
     const pick = online[crypto.randomInt(online.length)];
-    if (this.eventCount % 2 === 0 && online.length >= 2) {
-      this.startBossEvent(pick, 300, Math.round(BOSS_EVENT_MS / 60000));
-    } else if (!this.startGoldEvent(pick, 180, Math.round(GOLD_EVENT_MS / 60000))) {
-      this.eventNextAt = now + 10000;
+    const mins = (ms) => Math.round(ms / 60000);
+    if (nextCount % 2 === 0 && online.length >= 2) {
+      if (this.startBossEvent(pick, 300, mins(BOSS_EVENT_MS))) this.eventCount = nextCount;
+      else this.eventNextAt = now + 10000;
+      return;
     }
+    if (nextCount % 2 === 0) {
+      // With one player online, a local bot is Dr. Destructor so the boss
+      // event still starts and the solo player can hit it. If there is no
+      // open spot near the player, give them a Golden Dirt and try again on
+      // the next turn.
+      if (this.startBotBossEvent(pick, 300, mins(BOSS_EVENT_MS))) this.eventCount = nextCount;
+      else if (!this.startGoldEvent(pick, 180, mins(GOLD_EVENT_MS))) this.eventNextAt = now + 10000;
+      return;
+    }
+    if (this.startGoldEvent(pick, 180, mins(GOLD_EVENT_MS))) this.eventCount = nextCount;
+    else this.eventNextAt = now + 10000;
   }
 
   // Clean up a session that went offline: trades, chess, events, friends.
@@ -4593,7 +4675,7 @@ export class MockBackend {
     }
     if (cmd === 'destructo' || cmd === 'boss' || cmd === 'destructor') {
       if (this.event) {
-        if (this.event.k === 'boss' && this.event.bossToken === sess.token) {
+        if (this.event.k === 'boss' && (this.event.bossToken === sess.token || this.event.bot)) {
           this.stopEvent(false);
           say('Dr. Destructor is gone.');
         } else {

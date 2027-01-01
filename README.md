@@ -104,8 +104,9 @@ microphone in your browser to talk; you can still listen without it.
 
 Events start by themselves while players are online: a **Golden Dirt** block
 (a block near a player you hit for boxes) and **Dr. Destructor** (one player
-becomes the boss and other players hit them for boxes). Press the event bar to
-teleport to it. Events also end on time. The admin can start them with
+becomes the boss and other players hit them for boxes). With one player online,
+automatic events alternate between Golden Dirt and a local bot Dr. Destructor
+that the player can hit. Press the event bar to teleport to it. Events also end on time. The admin can start them with
 `/golden [hits] [minutes]` and `/destructo [hits] [minutes]` (run `/destructo`
 again as the boss to stop), and the server starts one on its own when the world
 is active.
